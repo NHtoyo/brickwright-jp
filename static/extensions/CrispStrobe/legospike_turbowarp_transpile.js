@@ -35,6 +35,38 @@
   const ArgumentType = Scratch.ArgumentType;
   const BlockType = Scratch.BlockType;
   const Cast = Scratch.Cast;
+  const SPIKE_COLOR_IDS = Object.freeze({
+    black: 0,
+    magenta: 1,
+    pink: 1,
+    purple: 2,
+    blue: 3,
+    azure: 4,
+    cyan: 4,
+    turquoise: 5,
+    green: 6,
+    yellow: 7,
+    orange: 8,
+    red: 9,
+    white: 10,
+    none: -1,
+    "no color": -1,
+    unknown: -1,
+  });
+  const normalizeSpikeColorId = (value) => {
+    if (typeof value === "number" && Number.isInteger(value)) {
+      return value === -1 || (value >= 0 && value <= 10) ? value : null;
+    }
+    const normalized = String(value ?? "").trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(SPIKE_COLOR_IDS, normalized)) {
+      return SPIKE_COLOR_IDS[normalized];
+    }
+    if (/^-?\d+$/.test(normalized)) {
+      const number = Number(normalized);
+      return number === -1 || (number >= 0 && number <= 10) ? number : null;
+    }
+    return null;
+  };
 
   // ============================================================================
   // YES/NO QUESTIONS
@@ -1386,10 +1418,12 @@
       "color.green": "Green",
       "color.blue": "Blue",
       "color.yellow": "Yellow",
-      "color.cyan": "Cyan",
-      "color.magenta": "Magenta",
+      "color.cyan": "Light blue",
+      "color.magenta": "Pink",
+      "color.pink": "Pink",
       "color.white": "White",
       "color.black": "Black",
+      "color.none": "No color",
       "state.pressed": "pressed",
       "state.hardPressed": "hard pressed",
       "state.released": "released",
@@ -1477,10 +1511,12 @@
       "color.green": "緑",
       "color.blue": "青",
       "color.yellow": "黄",
-      "color.cyan": "シアン",
-      "color.magenta": "マゼンタ",
+      "color.cyan": "水色",
+      "color.magenta": "ピンク",
+      "color.pink": "ピンク",
       "color.white": "白",
       "color.black": "黒",
+      "color.none": "色なし",
       "state.pressed": "押された",
       "state.hardPressed": "強く押された",
       "state.released": "離された",
@@ -2957,14 +2993,19 @@ async def _sensor_worker():
     previous = None
     last_sent = None
     while True:
-        if _active and not _emergency_stopped:
+        # Sensor reads are independent from motor/output execution. Reflection
+        # is a read-only request and remains available during an emergency stop.
+        if (_active and not _emergency_stopped) or _reflection_ports:
             snapshot = _read_sensor_snapshot()
             encoded = json.dumps(snapshot)
             now = time.ticks_ms()
             heartbeat_due = (
                 last_sent is None or _ticks_diff(now, last_sent) >= 1000
             )
-            if encoded != previous or heartbeat_due:
+            reflection_due = bool(_reflection_ports) and (
+                last_sent is None or _ticks_diff(now, last_sent) >= 250
+            )
+            if encoded != previous or heartbeat_due or reflection_due:
                 _send({"e": "sensor", "v": snapshot})
                 previous = encoded
                 last_sent = now
@@ -7385,29 +7426,14 @@ continuous_sensor_loop()
     }
 
     _recordPortEdges(port, previous, next) {
-      const colors = [
-        "black",
-        "magenta",
-        "purple",
-        "blue",
-        "azure",
-        "turquoise",
-        "green",
-        "yellow",
-        "orange",
-        "red",
-        "white",
-      ];
-      if (
-        next?.type === "color" &&
-        next.color >= 0 &&
-        next.color < colors.length
-      ) {
-        const nextColor = colors[next.color];
-        const previousColor =
-          previous?.type === "color" ? colors[previous.color] : null;
-        if (nextColor !== previousColor)
-          this._sensorEdges.add(`color:${port}:${nextColor}`);
+      const nextColor = next?.type === "color"
+        ? normalizeSpikeColorId(next.color)
+        : null;
+      const previousColor = previous?.type === "color"
+        ? normalizeSpikeColorId(previous.color)
+        : null;
+      if (nextColor !== null && nextColor !== previousColor) {
+        this._sensorEdges.add(`color:${port}:${nextColor}`);
       }
       if (next?.type === "force") {
         const previousPressed =
@@ -7540,13 +7566,27 @@ continuous_sensor_loop()
             typeof reading.reflection === "number" &&
             Number.isFinite(reading.reflection)
           ) {
-            next.reflection = reading.reflection;
-            next.reflectionReceivedAt = Date.now();
-            next.reflectionStatus = "received";
+            const observation = this._portObservations[port];
+            if (observation?.sessionId === this._connectionSession &&
+                observation.type === "color") {
+              next.reflection = reading.reflection;
+              next.reflectionReceivedAt = Date.now();
+              next.reflectionSessionId = this._connectionSession;
+              next.reflectionDeviceType = observation.deviceType;
+              next.reflectionStatus = "received";
+            } else {
+              delete next.reflection;
+              delete next.reflectionReceivedAt;
+              delete next.reflectionSessionId;
+              delete next.reflectionDeviceType;
+              next.reflectionStatus = "device-not-confirmed";
+            }
           } else {
             if (Object.prototype.hasOwnProperty.call(reading, "reflection")) {
               next.reflection = null;
               next.reflectionReceivedAt = null;
+              delete next.reflectionSessionId;
+              delete next.reflectionDeviceType;
               next.reflectionStatus = reading.reflection_status || "unavailable";
               if (reading.reflection_error) {
                 next.reflectionError = String(reading.reflection_error);
@@ -7554,6 +7594,8 @@ continuous_sensor_loop()
             } else {
               delete next.reflection;
               delete next.reflectionReceivedAt;
+              delete next.reflectionSessionId;
+              delete next.reflectionDeviceType;
               delete next.reflectionStatus;
               delete next.reflectionError;
             }
@@ -10634,10 +10676,23 @@ continuous_sensor_loop()
               data[offset + 2] > 127
                 ? data[offset + 2] - 256
                 : data[offset + 2];
+            const color = normalizeSpikeColorId(rawColor);
             stagePort(
               port,
               "color",
-              { type: "color", color: rawColor, red, green, blue, receivedAt },
+              {
+                type: "color",
+                color,
+                colorRawValue: rawColor,
+                colorStatus: color === null ? "invalid" : "valid",
+                colorReceivedAt: color === null ? null : receivedAt,
+                colorRawReceivedAt: receivedAt,
+                rawColorStatus: "available",
+                red,
+                green,
+                blue,
+                receivedAt,
+              },
               type
             );
             offset += 9;
@@ -10738,7 +10793,26 @@ continuous_sensor_loop()
       this._diagnostics.motorNotificationCount += staged.motorRecords;
       for (const [port, observation] of staged.ports) {
         const previous = this._portValues[port];
-        this._portValues[port] = observation.value;
+        const previousObservation = this._portObservations[port];
+        const previousReflectionIsCurrent = previous?.type === "color" &&
+          observation.type === "color" &&
+          previousObservation?.sessionId === this._connectionSession &&
+          previousObservation?.type === "color" &&
+          previousObservation?.deviceType === observation.deviceType &&
+          previous.reflectionSessionId === this._connectionSession &&
+          previous.reflectionDeviceType === observation.deviceType &&
+          Number.isFinite(previous.reflectionReceivedAt) &&
+          receivedAt - previous.reflectionReceivedAt <= 500;
+        this._portValues[port] = previousReflectionIsCurrent
+          ? {
+            ...observation.value,
+            reflection: previous.reflection,
+            reflectionReceivedAt: previous.reflectionReceivedAt,
+            reflectionSessionId: previous.reflectionSessionId,
+            reflectionDeviceType: previous.reflectionDeviceType,
+            reflectionStatus: previous.reflectionStatus,
+          }
+          : observation.value;
         this._portObservations[port] = {
           lastObservedAt: receivedAt,
           type: observation.type,
@@ -12575,6 +12649,8 @@ continuous_sensor_loop()
         attachmentId: device.attachmentId,
         colorDemandUntil: 0,
         rawDemandUntil: 0,
+        displayDemandUntil: 0,
+        displayColorMode: null,
         activeMode: 0,
         requestedMode: 0,
         switchState: "configuring-color",
@@ -12682,6 +12758,82 @@ continuous_sensor_loop()
       this._scheduleColorModeSwitch(normalized, device);
     }
 
+    setDisplayDemand(port, demand) {
+      const normalized = this._requirePort(port);
+      const device = this._devices[normalized];
+      if (!device) return false;
+      const now = this._monotonicNow();
+      const poll = this._sensorPollStates[normalized];
+      if (poll?.attachmentId === device.attachmentId) {
+        poll.displayDemandUntil = demand ? now + 1500 : 0;
+        if (demand) poll.nextDueAt = Math.min(poll.nextDueAt, now + 100);
+      }
+      if (device.type === "color" && device.colorModes?.attachmentId === device.attachmentId) {
+        const state = device.colorModes;
+        const measurement = demand?.measurement;
+        const displayColorMode = measurement === "color"
+          ? "color"
+          : ["rgbRaw", "rgb255", "red255", "green255", "blue255"].includes(measurement)
+            ? "raw"
+            : null;
+        state.displayDemandUntil = displayColorMode ? now + 1500 : 0;
+        state.displayColorMode = displayColorMode;
+        this._scheduleColorModeSwitch(normalized, device);
+      }
+      this._scheduleSensorPoll();
+      if (device.type === "motor") {
+        const positionState = this._motorPositionModes[normalized];
+        if (!positionState || positionState.attachmentId !== device.attachmentId) return false;
+        const requestedDisplay = demand?.type === "motor" ? demand.measurement : null;
+        if (!requestedDisplay) {
+          positionState.displayDemandMode = null;
+          positionState.displayDemandStatus = "idle";
+          positionState.displayDemandPromise = null;
+          return true;
+        }
+        const mode = requestedDisplay === "angleCount" || requestedDisplay === "speed" ? 2 : 3;
+        const demandKey = `${requestedDisplay}:${mode}`;
+        if (positionState.displayDemandMode !== demandKey) {
+          positionState.displayDemandMode = demandKey;
+          positionState.displayDemandStatus = "deferred";
+          positionState.displayDemandPromise = null;
+        }
+        const streamMatches = mode === 2
+          ? positionState.positionStreamMode === "pos-single" && this._portModes[normalized] === 2
+          : positionState.positionStreamMode === "apos-single" && this._portModes[normalized] === 3;
+        if (positionState.displayDemandStatus === "ready" && streamMatches) return false;
+        if (positionState.displayDemandStatus === "ready" && !streamMatches) {
+          positionState.displayDemandStatus = "deferred";
+        }
+        if (positionState.displayDemandStatus === "failed") return false;
+        if (positionState.displayDemandPromise) return positionState.displayDemandPromise;
+        // Scratch sampling and active motor output take priority over a UI-only
+        // position-mode switch. A later display lease can retry after they end.
+        if ((poll && poll.activeUntil > now) || this._motorOutputActive[normalized]) return false;
+        const request = this._ensureMotorPositionMode(normalized, mode).then(() => {
+          if (this._devices[normalized]?.attachmentId !== device.attachmentId) return false;
+          positionState.displayDemandStatus = "ready";
+          this._updateMotorPositionDiagnostics(normalized, positionState);
+          return true;
+        }).catch((error) => {
+          if (this._devices[normalized]?.attachmentId === device.attachmentId) {
+            positionState.displayDemandStatus = "failed";
+            positionState.displayDemandError = error.message;
+            this._updateMotorPositionDiagnostics(normalized, positionState);
+            this._recordCommunicationError(error);
+          }
+          return false;
+        }).finally(() => {
+          if (positionState.displayDemandPromise === request) {
+            positionState.displayDemandPromise = null;
+          }
+        });
+        positionState.displayDemandPromise = request;
+        return request;
+      }
+      return true;
+    }
+
     _scheduleColorModeSwitch(port, device) {
       const state = device?.colorModes;
       if (!state || state.switching ||
@@ -12694,8 +12846,13 @@ continuous_sensor_loop()
         state.switchTimer = null;
       }
       const now = this._monotonicNow();
-      const wantsRaw = state.rawDemandUntil > now;
-      const wantsColor = state.colorDemandUntil > now;
+      const scratchWantsRaw = state.rawDemandUntil > now;
+      const scratchWantsColor = state.colorDemandUntil > now;
+      const displayWantsMode = state.displayDemandUntil > now
+        ? state.displayColorMode
+        : null;
+      const wantsRaw = scratchWantsRaw || (!scratchWantsColor && displayWantsMode === "raw");
+      const wantsColor = scratchWantsColor || (!scratchWantsRaw && displayWantsMode === "color");
       let target = state.activeMode;
       if (wantsRaw && wantsColor) target = state.activeMode === 5 ? 0 : 5;
       else if (wantsRaw) target = 5;
@@ -12998,6 +13155,10 @@ continuous_sensor_loop()
         combinedStatus: "available-on-demand",
         combinedAttemptCount: 0,
         combinedRetryBlocked: false,
+        displayDemandMode: null,
+        displayDemandStatus: "idle",
+        displayDemandPromise: null,
+        displayDemandError: null,
         timeout: null,
       };
       this._motorPositionModes[port] = state;
@@ -13045,6 +13206,8 @@ continuous_sensor_loop()
         positionStreamMode: state.positionStreamMode,
         absolutePositionStatus: state.aposStatus,
         combinedPositionStatus: state.combinedStatus,
+        displayPositionDemandStatus: state.displayDemandStatus || "idle",
+        displayPositionDemandError: state.displayDemandError || null,
         absolutePositionAvailable: Boolean(
           typeof this._portValues[port].absolutePosition === "number"
         ),
@@ -14332,11 +14495,34 @@ continuous_sensor_loop()
       } else if (device.type === "color" && mode === 0) {
         const state = device.colorModes;
         if (state && state.activeMode !== 0) return;
-        const color = message[4] > 127 ? message[4] - 256 : message[4];
+        const rawColor = message[4] > 127 ? message[4] - 256 : message[4];
+        const color = normalizeSpikeColorId(rawColor);
+        if (color === null) {
+          // Preserve the invalid byte for diagnosis, without refreshing the
+          // valid color sample timestamp or producing a sensor edge.
+          this._portValues[port] = {
+            ...previous,
+            type: "color",
+            color: null,
+            colorRawValue: rawColor,
+            colorStatus: "invalid",
+            colorReceivedAt: null,
+            colorMode: 0,
+            colorModeStatus: "invalid",
+          };
+          if (state) {
+            state.lastSampleAt = this._monotonicNow();
+            state.switchState = "ready";
+            this._scheduleColorModeSwitch(port, device);
+          }
+          return;
+        }
         next = {
           ...next,
           type: "color",
           color,
+          colorRawValue: rawColor,
+          colorStatus: "valid",
           colorMode: 0,
           colorRawReceivedAt: null,
           colorModeStatus: state?.switchState || "ready",
@@ -14453,22 +14639,10 @@ continuous_sensor_loop()
     }
 
     _recordColorEdge(port, previous, current) {
-      const colorNames = [
-        "black",
-        "magenta",
-        "purple",
-        "blue",
-        "azure",
-        "turquoise",
-        "green",
-        "yellow",
-        "orange",
-        "red",
-        "white",
-      ];
-      if (current < 0 || current >= colorNames.length || current === previous)
-        return;
-      this._sensorEdges.add(`color:${port}:${colorNames[current]}`);
+      const currentId = normalizeSpikeColorId(current);
+      const previousId = normalizeSpikeColorId(previous);
+      if (currentId === null || currentId === previousId) return;
+      this._sensorEdges.add(`color:${port}:${currentId}`);
     }
 
     _consumeSensorEdge(key) {
@@ -16421,6 +16595,38 @@ continuous_sensor_loop()
       this.setSensorDemand(normalized, true);
       return false;
     }
+    setDisplayDemands(demands) {
+      if (!demands || typeof demands !== "object" || Array.isArray(demands)) {
+        throw new TypeError("Display sensor demands must be an object keyed by port");
+      }
+      const validPorts = this.availablePorts;
+      const promises = [];
+      const demandPorts = this._activeProtocol === "essential"
+        ? ["A", "B"]
+        : SpikePorts;
+      for (const port of demandPorts) {
+        const demand = demands[port];
+        const validDemand = demand && typeof demand === "object" &&
+          typeof demand.type === "string" && typeof demand.measurement === "string" &&
+          ["motor", "color", "force", "distance", "matrix3", "matrix5"].includes(demand.type);
+        const active = validDemand && validPorts.includes(port);
+        if (this._activeProtocol === "essential") {
+          const result = this._essential.setDisplayDemand(port, active ? demand : null);
+          if (result && typeof result.then === "function") promises.push(result);
+        } else if (active && this.isConnected()) {
+          // The router's existing demand lease is diagnostic on Prime; the
+          // hub's direct notification stream already carries these readings.
+          this.setSensorDemand(port, true);
+        }
+      }
+      if (this._activeProtocol === "spike3" && this.isConnected()) {
+        const hub = this._spike3;
+        if (hub && typeof hub._syncReflectionPorts === "function") {
+          promises.push(hub._syncReflectionPorts());
+        }
+      }
+      return Promise.all(promises).then(() => true);
+    }
     setDistanceSensorMode(port, mode) {
       const normalized = String(port || "").trim().toUpperCase();
       if (this._activeProtocol !== "essential") {
@@ -17106,17 +17312,19 @@ continuous_sensor_loop()
       this.indentLevel--;
       this.addLine("");
 
-      this.addLine("def spike_color_name(value):");
+      this.addLine("def spike_color_index(value):");
+      this.indentLevel++;
+      this.addLine("names = ('BLACK', 'MAGENTA', 'PURPLE', 'BLUE', 'AZURE', 'TURQUOISE', 'GREEN', 'YELLOW', 'ORANGE', 'RED', 'WHITE')");
       this.indentLevel++;
       this.addLine(
-        "for name in ('BLACK', 'MAGENTA', 'PURPLE', 'BLUE', 'AZURE', 'TURQUOISE', 'GREEN', 'YELLOW', 'ORANGE', 'RED', 'WHITE'):"
+        "for index, name in enumerate(names):"
       );
       this.indentLevel++;
-      this.addLine(
-        "if getattr(color, name, object()) == value: return name.lower()"
-      );
+      this.addLine("if getattr(color, name, object()) == value: return index");
       this.indentLevel--;
-      this.addLine("return 'none'");
+      this.addLine("if getattr(color, 'UNKNOWN', object()) == value: return -1");
+      this.indentLevel--;
+      this.addLine("raise ValueError('unknown SPIKE color value: ' + str(value))");
       this.indentLevel--;
       this.addLine("");
 
@@ -17310,14 +17518,9 @@ continuous_sensor_loop()
       this.indentLevel--;
       this.addLine("elif kind == 'color':");
       this.indentLevel++;
+      this.addLine("expected_color = int(expected)");
       this.addLine(
-        "expected_color = getattr(color, str(expected).upper(), None)"
-      );
-      this.addLine(
-        "if expected_color is None: raise ValueError('unknown color event: ' + str(expected))"
-      );
-      this.addLine(
-        "current = color_sensor.color(require_device(port_name)) == expected_color"
+        "current = spike_color_index(color_sensor.color(require_device(port_name))) == expected_color"
       );
       this.addLine("if current and not previous: return");
       this.addLine("previous = current");
@@ -17535,10 +17738,12 @@ continuous_sensor_loop()
         const expected = this.getInputValue(hatBlock, "GESTURE", blocks);
         this.addLine(`await wait_for_sensor_hat("gesture", ${expected})`);
       } else if (opcode === "spikeprime_whenColor") {
-        const expected = this.getInputValue(hatBlock, "COLOR", blocks);
+        const expected = this.getInputValue(hatBlock, "COLOR", blocks).replace(/"/g, "");
+        const expectedColorId = normalizeSpikeColorId(expected);
+        if (expectedColorId === null) throw new Error(`Unsupported color selection: ${expected}`);
         const portName = this.getInputValue(hatBlock, "PORT", blocks);
         this.addLine(
-          `await wait_for_sensor_hat("color", ${expected}, ${portName})`
+          `await wait_for_sensor_hat("color", ${expectedColorId}, ${portName})`
         );
       } else if (opcode === "spikeprime_whenForceSensor") {
         const expected = this.getInputValue(hatBlock, "STATE", blocks);
@@ -18711,18 +18916,17 @@ continuous_sensor_loop()
           ""
         );
         this.usedSensors.add(port);
-        return `spike_color_name(color_sensor.color(require_device("${port}")))`;
+        return `spike_color_index(color_sensor.color(require_device("${port}")))`;
       } else if (block.opcode === "spikeprime_isColor") {
         const port = this.getInputValue(block, "PORT", blocks).replace(
           /"/g,
           ""
         );
-        const expected = this.getInputValue(block, "COLOR", blocks).replace(
-          /"/g,
-          ""
-        );
+        const expected = this.getInputValue(block, "COLOR", blocks).replace(/"/g, "");
+        const expectedColorId = normalizeSpikeColorId(expected);
+        if (expectedColorId === null) throw new Error(`Unsupported color selection: ${expected}`);
         this.usedSensors.add(port);
-        return `(spike_color_name(color_sensor.color(require_device("${port}"))) == ${pyStringLiteral(expected.toLowerCase())})`;
+        return `(spike_color_index(color_sensor.color(require_device("${port}"))) == ${expectedColorId})`;
       } else if (block.opcode === "spikeprime_getReflection") {
         const port = this.getInputValue(block, "PORT", blocks).replace(
           /"/g,
@@ -19058,6 +19262,8 @@ continuous_sensor_loop()
           this.getSupportedBlockOpcodes(model),
         setDistanceSensorMode: (port, mode) =>
           this._peripheral.setDistanceSensorMode(port, mode),
+        setDisplayDemands: (demands) =>
+          this._peripheral.setDisplayDemands(demands),
         prepareInternalController: (source) =>
           this.prepareInternalControllerForScratch(source),
         supports: (capability) => this._peripheral.supports(capability),
@@ -21672,14 +21878,15 @@ continuous_sensor_loop()
           COLOR: {
             acceptReporters: true,
             items: [
-              "red",
-              "green",
-              "blue",
-              "yellow",
-              "cyan",
               "magenta",
+              "blue",
+              "cyan",
+              "green",
+              "yellow",
+              "red",
               "white",
               "black",
+              "none",
             ].map((value) => menuItem(`color.${value}`, value)),
           },
           FORCE_STATE: {
@@ -23335,24 +23542,13 @@ continuous_sensor_loop()
       this._peripheral.setColorDemand?.(port, "color");
       this._peripheral.setSensorDemand?.(port, true);
       const portData = this._peripheral.portValues[port];
-      const freshColor = this._peripheral.detectedHubModel === "essential"
-        ? this._hasFreshModeReading(portData, portData?.colorReceivedAt, port)
-        : this._hasFreshPortReading(portData, port);
+      const colorReceivedAt = Object.prototype.hasOwnProperty.call(
+        portData || {}, "colorReceivedAt"
+      ) ? portData.colorReceivedAt : portData?.receivedAt;
+      const freshColor = this._hasFreshModeReading(portData, colorReceivedAt, port);
       if (portData?.type === "color" && freshColor) {
-        const colorNames = [
-          "black",
-          "magenta",
-          "purple",
-          "blue",
-          "azure",
-          "turquoise",
-          "green",
-          "yellow",
-          "orange",
-          "red",
-          "white",
-        ];
-        return colorNames[portData.color] || "none";
+        const color = normalizeSpikeColorId(portData.color);
+        return color === null ? "" : color;
       }
       return "";
     }
@@ -23391,9 +23587,10 @@ continuous_sensor_loop()
       const channel = Cast.toString(args.CHANNEL).toLowerCase();
       if (!["red", "green", "blue"].includes(channel)) return "";
       const portData = this._peripheral.portValues[port];
-      const freshRawColor = this._peripheral.detectedHubModel === "essential"
-        ? this._hasFreshModeReading(portData, portData?.colorRawReceivedAt, port)
-        : this._hasFreshPortReading(portData, port);
+      const colorRawReceivedAt = Object.prototype.hasOwnProperty.call(
+        portData || {}, "colorRawReceivedAt"
+      ) ? portData.colorRawReceivedAt : portData?.receivedAt;
+      const freshRawColor = this._hasFreshModeReading(portData, colorRawReceivedAt, port);
       return freshRawColor &&
         typeof portData?.[channel] === "number"
         ? portData[channel]
@@ -23406,9 +23603,10 @@ continuous_sensor_loop()
       this._peripheral.setColorDemand?.(port, "raw");
       this._peripheral.setSensorDemand?.(port, true);
       const portData = this._peripheral.portValues[port];
-      const freshRawColor = this._peripheral.detectedHubModel === "essential"
-        ? this._hasFreshModeReading(portData, portData?.colorRawReceivedAt, port)
-        : this._hasFreshPortReading(portData, port);
+      const colorRawReceivedAt = Object.prototype.hasOwnProperty.call(
+        portData || {}, "colorRawReceivedAt"
+      ) ? portData.colorRawReceivedAt : portData?.receivedAt;
+      const freshRawColor = this._hasFreshModeReading(portData, colorRawReceivedAt, port);
       const raw = freshRawColor &&
         typeof portData?.[channel] === "number" ? portData[channel] : "";
       if (raw === "" || !Number.isFinite(Number(raw))) return "";
@@ -23445,34 +23643,27 @@ continuous_sensor_loop()
       this._peripheral.setSensorDemand?.(port, true);
       if (this._peripheral.protocol !== "spike3") return this.isColor(args);
       const portData = this._peripheral.portValues[port];
-      if (!this._hasFreshModeReading(portData, portData?.colorReceivedAt, port)) return false;
-      const color = Cast.toString(args.COLOR).toLowerCase();
+      const colorReceivedAt = Object.prototype.hasOwnProperty.call(
+        portData || {}, "colorReceivedAt"
+      ) ? portData.colorReceivedAt : portData?.receivedAt;
+      if (!this._hasFreshModeReading(portData, colorReceivedAt, port)) return false;
+      const color = normalizeSpikeColorId(args.COLOR);
+      if (color === null) return false;
       return this._peripheral._consumeSensorEdge(`color:${port}:${color}`);
     }
     isColor(args) {
       const port = Cast.toString(args.PORT).trim().toUpperCase();
       this._peripheral.setColorDemand?.(port, "color");
       this._peripheral.setSensorDemand?.(port, true);
-      const color = Cast.toString(args.COLOR).toLowerCase();
+      const expectedColor = normalizeSpikeColorId(args.COLOR);
+      if (expectedColor === null) return false;
       const portData = this._peripheral.portValues[port];
-      const freshColor = this._peripheral.detectedHubModel === "essential"
-        ? this._hasFreshModeReading(portData, portData?.colorReceivedAt, port)
-        : this._hasFreshPortReading(portData, port);
+      const colorReceivedAt = Object.prototype.hasOwnProperty.call(
+        portData || {}, "colorReceivedAt"
+      ) ? portData.colorReceivedAt : portData?.receivedAt;
+      const freshColor = this._hasFreshModeReading(portData, colorReceivedAt, port);
       if (portData?.type === "color" && freshColor) {
-        const colorNames = [
-          "black",
-          "magenta",
-          "purple",
-          "blue",
-          "azure",
-          "turquoise",
-          "green",
-          "yellow",
-          "orange",
-          "red",
-          "white",
-        ];
-        return colorNames[portData.color] === color;
+        return normalizeSpikeColorId(portData.color) === expectedColor;
       }
       return false;
     }

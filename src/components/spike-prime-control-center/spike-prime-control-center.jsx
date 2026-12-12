@@ -13,9 +13,17 @@ import styles from './spike-prime-control-center.css';
 
 const PORTS = ['A', 'B', 'C', 'D', 'E', 'F'];
 const SPIKE_COLOR_NAMES = {
-    en: ['black', 'magenta', 'purple', 'blue', 'azure', 'turquoise', 'green', 'yellow', 'orange', 'red', 'white'],
-    ja: ['黒', 'マゼンタ', '紫', '青', '水色', 'ターコイズ', '緑', '黄', 'オレンジ', '赤', '白']
+    en: [
+        'Black', 'Pink', 'Purple', 'Blue', 'Light blue', 'Turquoise',
+        'Green', 'Yellow', 'Orange', 'Red', 'White'
+    ],
+    ja: ['黒', 'ピンク', '紫', '青', '水色', 'ターコイズ', '緑', '黄色', 'オレンジ', '赤', '白']
 };
+const SPIKE_COLOR_SWATCHES = [
+    '#000000', '#ec008c', '#8c52ff', '#009fe3', '#80e5ef', '#40c9b0',
+    '#00b54a', '#ffe36e', '#ff8500', '#ff1010', '#ffffff'
+];
+const DISPLAY_PREFERENCE_STORAGE_KEY = 'brickwright.spikePrime.portDisplay.v1';
 
 const words = {
     en: {
@@ -129,23 +137,34 @@ const words = {
         liveView: 'Live hub view',
         pcRunLabel: 'PC Scratch: use the green flag',
         standaloneLabel: 'Hub standalone',
-        absoluteAngle: 'APOS (0–359°)',
-        absolutePositionRaw: 'APOS raw (signed)',
-        countedAngle: 'POS (cumulative)',
-        measuredSpeed: 'Measured speed',
-        derivedSpeed: 'Derived speed (from POS)',
-        unknownSpeed: 'Speed (source unknown)',
+        absoluteAngle: 'Angle',
+        absolutePositionRaw: 'Angle',
+        countedAngle: 'Angle count',
+        measuredSpeed: 'Speed',
+        derivedSpeed: 'Speed',
+        unknownSpeed: 'Speed',
         speedPercentUnit: '%',
         speedDegreesPerSecondUnit: '°/s',
-        displayMode: 'Port display',
-        valueMode: 'Value',
-        stateMode: 'State / reflection',
+        portDisplay: 'Show in top bar',
+        displayAngle: 'Angle',
+        displayAngleCount: 'Angle count',
+        displaySpeed: 'Speed',
+        displayPower: 'Power',
+        displayColor: 'Color',
+        displayReflection: 'Reflection',
+        displayRawRGB: 'RAW RGB',
+        displayRGB255: 'RGB (0–255)',
+        displayRed255: 'R (0–255)',
+        displayGreen255: 'G (0–255)',
+        displayBlue255: 'B (0–255)',
+        displayForce: 'Force',
+        displayPressed: 'Pressed state',
+        displayDistance: 'Distance',
+        displayMatrix: 'Light state',
         reflection: 'Reflection',
         noColor: 'No color detected',
         unsupportedOperation: 'This operation is not supported by the connected hub model.',
         unsupportedDevice: 'This device is not supported by the connected hub model.',
-        positionLabel: 'POS',
-        absoluteLabel: 'ABS',
         diagnostics: 'Communication diagnostics',
         diagnosticsLog: 'Open diagnostics log',
         controllerSettings: 'Controller setup'
@@ -255,23 +274,34 @@ const words = {
         liveView: 'ハブのライブ表示',
         pcRunLabel: 'PC上のScratch：緑の旗で実行',
         standaloneLabel: 'ハブで単独実行',
-        absoluteAngle: 'APOS（0～359°）',
-        absolutePositionRaw: 'APOS生値（符号付き）',
-        countedAngle: 'POS（累積角度）',
-        measuredSpeed: '実測速度',
-        derivedSpeed: 'POS差分から算出した速度',
-        unknownSpeed: '速度（取得元不明）',
+        absoluteAngle: '角度',
+        absolutePositionRaw: '角度',
+        countedAngle: '角度カウント',
+        measuredSpeed: '速度',
+        derivedSpeed: '速度',
+        unknownSpeed: '速度',
         speedPercentUnit: '%',
         speedDegreesPerSecondUnit: '°/秒',
-        displayMode: 'ポート表示',
-        valueMode: '測定値',
-        stateMode: '状態・反射光',
+        portDisplay: '上部の表示',
+        displayAngle: '角度',
+        displayAngleCount: '角度カウント',
+        displaySpeed: '速度',
+        displayPower: 'パワー',
+        displayColor: '色',
+        displayReflection: '反射光',
+        displayRawRGB: 'RAW RGB',
+        displayRGB255: 'RGB（0～255）',
+        displayRed255: 'R（0～255）',
+        displayGreen255: 'G（0～255）',
+        displayBlue255: 'B（0～255）',
+        displayForce: '力',
+        displayPressed: '押された状態',
+        displayDistance: '距離',
+        displayMatrix: 'ライトの状態',
         reflection: '反射光',
         noColor: '色を検出していません',
         unsupportedOperation: '接続中のハブではこの操作を利用できません。',
         unsupportedDevice: 'この機器は接続中のハブでは利用できません。',
-        positionLabel: 'POS',
-        absoluteLabel: 'ABS',
         diagnostics: '通信診断',
         diagnosticsLog: '診断ログを開く',
         controllerSettings: '制御プログラムの設定'
@@ -391,7 +421,7 @@ class SpikePrimeControlCenter extends React.Component {
         super(props);
         this.state = {
             open: false,
-            displayMode: 'value',
+            displayPreferences: this.readDisplayPreferences(),
             snapshot: null,
             now: Date.now(),
             busy: false,
@@ -414,6 +444,7 @@ class SpikePrimeControlCenter extends React.Component {
         this.routerAdapters = new WeakMap();
         this.currentConnectionIdentity = null;
         this.lastDesktopActivitySignature = null;
+        this.lastDisplayDemandRefreshAt = 0;
         this.projectRunning = Boolean(props.vm.runtime && props.vm.runtime.running);
         this.handleProjectStarted = () => {
             this.projectRunning = true;
@@ -435,7 +466,8 @@ class SpikePrimeControlCenter extends React.Component {
             'handleReviewSavedController', 'handleConfirmSavedController',
             'handleCancelSavedController',
             'handleConnectionModeChanged', 'handlePeripheralListUpdate',
-            'handlePeripheralRequestError', 'handleConnectPeripheral', 'handleDisplayModeChanged',
+            'handlePeripheralRequestError', 'handleConnectPeripheral',
+            'handleDisplayPreferenceChanged',
             'handleHubModelChanged', 'handleRetryExtensionLoad', 'handleOpenDiagnosticsLog',
             'handleDistanceModeChanged'
         ]);
@@ -545,6 +577,10 @@ class SpikePrimeControlCenter extends React.Component {
                     connectPeripheral: peripheralId => router.connect(peripheralId),
                     setMode: mode => router.setMode(mode),
                     setHubModel: () => {},
+                    setDisplayDemands: demands => {
+                        if (router.setDisplayDemands) return router.setDisplayDemands(demands);
+                        return Promise.resolve(false);
+                    },
                     disconnect: () => router.disconnect(),
                     stop: () => router.stopAll()
                 });
@@ -606,6 +642,7 @@ class SpikePrimeControlCenter extends React.Component {
             });
         }
         this.currentConnectionIdentity = nextConnectionIdentity;
+        this.syncDisplayDemands(api, snapshot);
         const controllerSlot = snapshot && Number.isInteger(snapshot.controllerSlot) ?
             snapshot.controllerSlot : null;
         const savedControllerConfirmation = this.state.savedControllerConfirmation;
@@ -741,10 +778,196 @@ class SpikePrimeControlCenter extends React.Component {
     }
 
     getColorName (value) {
-        if (!hasNumber(value) || value < 0) return this.getWords().noColor;
+        if (!Number.isInteger(value) || value < -1 || value > 10) return null;
+        if (value === -1) return this.getWords().noColor;
         const language = this.getWords() === words.ja ? 'ja' : 'en';
-        return SPIKE_COLOR_NAMES[language][value] ||
-            `${language === 'ja' ? '色番号' : 'Color code'} ${value}`;
+        return SPIKE_COLOR_NAMES[language][value] || null;
+    }
+
+    readDisplayPreferences () {
+        try {
+            const storage = window.localStorage;
+            if (!storage) return {};
+            const value = JSON.parse(storage.getItem(DISPLAY_PREFERENCE_STORAGE_KEY) || '{}');
+            return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        } catch (error) {
+            return {};
+        }
+    }
+
+    getDisplayPreferenceKey (snapshot, port, reading, type) {
+        const model = this.getEffectiveModel(snapshot) || 'auto';
+        const deviceType = reading && (reading.deviceId ?? reading.deviceType ?? reading.motorType);
+        return `${model}:${port}:${type}:${deviceType ?? 'default'}`;
+    }
+
+    getDisplayModes (type, reading, snapshot, api = this.getAPI()) {
+        const w = this.getWords();
+        if (type === 'motor') {
+            const modes = [{value: 'angle', label: w.displayAngle}];
+            const model = this.getEffectiveModel(snapshot);
+            if (model === 'essential' || hasNumber(reading && (reading.relativePosition ?? reading.degreesCounted))) {
+                modes.push({value: 'angleCount', label: w.displayAngleCount});
+            }
+            if (model === 'prime' || model === 'essential' || hasNumber(reading && reading.speed)) {
+                modes.push({value: 'speed', label: w.displaySpeed});
+            }
+            if (model === 'prime' || hasNumber(reading && reading.power)) {
+                modes.push({value: 'power', label: w.displayPower});
+            }
+            return modes;
+        }
+        if (type === 'color') {
+            const modes = [{value: 'color', label: w.displayColor}];
+            const model = this.getEffectiveModel(snapshot);
+            if (api && typeof api.supports === 'function' && api.supports('reflection')) {
+                modes.push({value: 'reflection', label: w.displayReflection});
+            }
+            const rawFormatVerified = Boolean(reading && (
+                reading.rawColorStatus === 'available' ||
+                (reading.colorModeMetadata && reading.colorModeMetadata.format &&
+                    reading.colorModeMetadata.format.status === 'verified')
+            ));
+            const rawAvailable = model === 'prime' || rawFormatVerified;
+            if (rawAvailable) {
+                modes.push(
+                    {value: 'rgbRaw', label: w.displayRawRGB},
+                    {value: 'rgb255', label: w.displayRGB255},
+                    {value: 'red255', label: w.displayRed255},
+                    {value: 'green255', label: w.displayGreen255},
+                    {value: 'blue255', label: w.displayBlue255}
+                );
+            }
+            return modes;
+        }
+        if (type === 'force') {
+            return [
+                {value: 'force', label: w.displayForce},
+                {value: 'pressed', label: w.displayPressed}
+            ];
+        }
+        if (type === 'distance') return [{value: 'distance', label: w.displayDistance}];
+        if (type === 'matrix3' || type === 'matrix5') {
+            return [{value: 'matrix', label: w.displayMatrix}];
+        }
+        return [];
+    }
+
+    getDisplayPreference (snapshot, port, reading, type) {
+        const modes = this.getDisplayModes(type, reading, snapshot);
+        const key = this.getDisplayPreferenceKey(snapshot, port, reading, type);
+        const saved = this.state.displayPreferences && this.state.displayPreferences[key];
+        return modes.some(mode => mode.value === saved) ? saved : (modes[0] && modes[0].value);
+    }
+
+    getDisplaySample (port, type, mode, reading, motor, snapshot) {
+        if (!mode || !reading || !snapshot || !snapshot.connected) return null;
+        const motorValues = type === 'motor' ? this.getMotorPositionValues(reading, motor) : null;
+        let receivedAt = reading.receivedAt;
+        const getMeasurementReceivedAt = field => {
+            for (const source of [reading, motor]) {
+                if (source && Object.prototype.hasOwnProperty.call(source, field)) return source[field];
+            }
+            return reading.receivedAt;
+        };
+        let value = null;
+        let colorId = null;
+        if (type === 'motor') {
+            if (mode === 'angle') {
+                receivedAt = getMeasurementReceivedAt('absolutePositionReceivedAt');
+                value = hasNumber(motorValues.absoluteAngle) ? `${motorValues.absoluteAngle}°` : null;
+            } else if (mode === 'angleCount') {
+                receivedAt = getMeasurementReceivedAt('relativePositionReceivedAt');
+                value = hasNumber(motorValues.countedPosition) ? `${motorValues.countedPosition}°` : null;
+            } else if (mode === 'speed') {
+                receivedAt = getMeasurementReceivedAt('speedReceivedAt');
+                if (hasNumber(motorValues.speed)) {
+                    value = motorValues.speedUnit === 'percent-of-max' ? `${motorValues.speed}%` :
+                        motorValues.speedUnit === 'degrees-per-second' ? `${motorValues.speed}°/s` :
+                            String(motorValues.speed);
+                }
+            } else if (mode === 'power' && hasNumber(reading.power)) {
+                receivedAt = getMeasurementReceivedAt('powerReceivedAt');
+                value = `${reading.power}%`;
+            }
+        } else if (type === 'color') {
+            if (mode === 'color') {
+                receivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorReceivedAt') ?
+                    reading.colorReceivedAt : receivedAt;
+                if (Number.isInteger(reading.color) && reading.color >= -1 && reading.color <= 10 &&
+                    reading.colorStatus !== 'invalid') colorId = reading.color;
+            } else if (mode === 'reflection') {
+                receivedAt = reading.reflectionReceivedAt;
+                if (hasNumber(reading.reflection)) value = `${reading.reflection}%`;
+            } else if (['rgbRaw', 'rgb255', 'red255', 'green255', 'blue255'].includes(mode)) {
+                receivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorRawReceivedAt') ?
+                    reading.colorRawReceivedAt : receivedAt;
+                if ([reading.red, reading.green, reading.blue].every(hasNumber)) {
+                    const channels = [reading.red, reading.green, reading.blue];
+                    const normalized = channels.map(channel => Math.round(
+                        Math.max(0, Math.min(1023, Number(channel))) * 255 / 1023
+                    ));
+                    if (mode === 'rgbRaw') value = channels.join(', ');
+                    else if (mode === 'rgb255') value = normalized.join(', ');
+                    else {
+                        const index = {red255: 0, green255: 1, blue255: 2}[mode];
+                        value = String(normalized[index]);
+                    }
+                }
+            }
+        } else if (type === 'force') {
+            if (mode === 'pressed' && typeof reading.pressed === 'boolean') {
+                value = reading.pressed ? this.getWords().pressed : this.getWords().released;
+            } else if (mode === 'force' && hasNumber(reading.force)) {
+                value = `${reading.force}%`;
+            }
+        } else if (type === 'distance' && mode === 'distance') {
+            const distance = reading.distanceMM ?? reading.distance;
+            if (hasNumber(distance)) value = `${distance} mm`;
+        } else if ((type === 'matrix3' || type === 'matrix5') && mode === 'matrix' && Array.isArray(reading.pixels)) {
+            value = reading.pixels.some(pixel => Number(pixel) > 0) ? 'ON' : 'OFF';
+        }
+
+        const freshness = this.getPortFreshness(port, {...reading, receivedAt}, snapshot);
+        if (!isSpikeSensorSampleUsable(freshness)) return null;
+        if (mode === 'color') return colorId === null ? null : {colorId};
+        return value === null ? null : {value};
+    }
+
+    syncDisplayDemands (api, snapshot, force = false) {
+        if (!api || typeof api.setDisplayDemands !== 'function') return;
+        const now = Date.now();
+        if (!force && now - this.lastDisplayDemandRefreshAt < 700) return;
+        this.lastDisplayDemandRefreshAt = now;
+        const demands = {};
+        if (snapshot && snapshot.connected) {
+            for (const port of PORTS) {
+                if (!this.shouldShowPort(port, snapshot)) continue;
+                const portSensor = snapshot.portSensors && snapshot.portSensors[port];
+                const motor = snapshot.motorPorts && snapshot.motorPorts[port];
+                const devices = snapshot.portDevices ||
+                    (snapshot.diagnostics && snapshot.diagnostics.portDevices);
+                const reading = {
+                    ...((devices && devices[port]) || {}),
+                    ...(motor || {}),
+                    ...(portSensor || {}),
+                    ...(this.getPortObservation(port, snapshot) || {})
+                };
+                const type = this.getPortType(reading, motor);
+                const measurement = this.getDisplayPreference(snapshot, port, reading, type);
+                if (measurement) demands[port] = {type, measurement};
+            }
+        }
+        try {
+            const result = api.setDisplayDemands(demands);
+            if (result && typeof result.catch === 'function') {
+                result.catch(error => {
+                    if (this.mounted) this.setState({error: error.message || String(error)});
+                });
+            }
+        } catch (error) {
+            if (this.mounted) this.setState({error: error.message || String(error)});
+        }
     }
 
     handleTogglePanel () {
@@ -1015,8 +1238,24 @@ class SpikePrimeControlCenter extends React.Component {
             slot === snapshot.controllerSlot);
     }
 
-    handleDisplayModeChanged (event) {
-        this.setState({displayMode: event.target.value});
+    handleDisplayPreferenceChanged (event) {
+        const key = event.currentTarget.dataset.preferenceKey;
+        const mode = event.target.value;
+        if (!key || !mode) return;
+        const displayPreferences = {
+            ...this.state.displayPreferences,
+            [key]: mode
+        };
+        try {
+            const storage = window.localStorage;
+            if (storage) storage.setItem(DISPLAY_PREFERENCE_STORAGE_KEY, JSON.stringify(displayPreferences));
+        } catch (error) {
+            // Preferences remain active for this session if storage is unavailable.
+        }
+        this.setState({displayPreferences}, () => {
+            this.lastDisplayDemandRefreshAt = 0;
+            this.syncDisplayDemands(this.getAPI(), this.state.snapshot, true);
+        });
     }
 
     handleDistanceModeChanged (event) {
@@ -1185,38 +1424,14 @@ class SpikePrimeControlCenter extends React.Component {
         const portDevice = portDevices && portDevices[port];
         const reading = {...(portDevice || {}), ...(motor || {}), ...(portSensor || {}), ...(observation || {})};
         const type = this.getPortType(reading, motor);
-        const receivedAt = Number.isFinite(portSensor && portSensor.receivedAt) ?
-            portSensor.receivedAt : Number.isFinite(motor && motor.receivedAt) ?
-                motor.receivedAt : observation && observation.lastObservedAt;
-        reading.receivedAt = receivedAt;
-        const freshness = this.getPortFreshness(port, reading, snapshot);
-        const usableSample = isSpikeSensorSampleUsable(freshness);
         if (!type) return null;
-        const motorValues = type === 'motor' ? this.getMotorPositionValues(reading, motor) : null;
-        const detected = usableSample && (Number.isFinite(receivedAt) || Boolean(motorValues && (
-            hasNumber(motorValues.absoluteAngle) || hasNumber(motorValues.countedPosition) ||
-            hasNumber(motorValues.speed)
-        )));
         const deviceLabel = this.getDeviceLabel(type, reading, w);
         const motorSizeLabel = type === 'motor' ? this.getMotorSizeLabel(reading, w) : null;
-        let value = null;
-        if (detected && type === 'distance' && reading.quality === 'out-of-range') {
-            value = w.outOfRange;
-        } else if (detected && type === 'motor' && hasNumber(motorValues.absoluteAngle)) {
-            value = `${motorValues.absoluteAngle}°`;
-        } else if (detected && type === 'force' && this.state.displayMode === 'state' &&
-            typeof reading.pressed === 'boolean') {
-            value = reading.pressed ? w.pressed : w.released;
-        } else if (detected && type === 'force' && hasNumber(reading.force)) value = `${reading.force}%`;
-        else if (detected && type === 'distance' && hasNumber(reading.distanceMM ?? reading.distance)) {
-            value = `${reading.distanceMM ?? reading.distance} mm`;
-        } else if (detected && type === 'color' && reading.color !== null && typeof reading.color !== 'undefined') {
-            value = this.getColorName(reading.color);
-        } else if (detected && (type === 'matrix3' || type === 'matrix5') && Array.isArray(reading.pixels)) {
-            value = reading.pixels.some(pixel => Number(pixel) > 0) ? 'ON' : 'OFF';
-        } else if (detected && reading.value !== null && typeof reading.value !== 'undefined') {
-            value = String(reading.value);
-        }
+        const selectedMode = this.getDisplayPreference(snapshot, port, reading, type);
+        const sample = this.getDisplaySample(port, type, selectedMode, reading, motor, snapshot);
+        const hasColorId = Boolean(sample && Object.prototype.hasOwnProperty.call(sample, 'colorId'));
+        const value = hasColorId ?
+            `${this.getColorName(sample.colorId)} (${sample.colorId})` : sample && sample.value;
         const iconType = type === 'motor' || type === 'force' || type === 'distance' ||
             type === 'color' || type === 'matrix3' || type === 'matrix5' ? type : 'device';
         return (
@@ -1231,7 +1446,19 @@ class SpikePrimeControlCenter extends React.Component {
                 <span className={styles.portIcon}><HardwareIcon type={iconType} /></span>
                 <span className={styles.portIdentity}><strong>{port}</strong></span>
                 {motorSizeLabel ? <span className={styles.portMotorSize}>{motorSizeLabel}</span> : null}
-                {value === null ? null : <span className={styles.portValue}>{value}</span>}
+                {hasColorId ? (
+                    <span className={styles.portValue}>
+                        <span
+                            aria-hidden="true"
+                            className={`${styles.colorSwatch} ${sample.colorId === -1 ? styles.noColorSwatch : ''}`}
+                            style={sample.colorId === -1 ? null : {
+                                backgroundColor: SPIKE_COLOR_SWATCHES[sample.colorId]
+                            }}
+                        />
+                        <span>{sample.colorId}</span>
+                    </span>
+                ) : typeof value === 'string' ?
+                    <span className={styles.portValue}>{value}</span> : null}
             </button>
         );
     }
@@ -1269,6 +1496,19 @@ class SpikePrimeControlCenter extends React.Component {
                 hasNumber(reading.force) || hasNumber(reading.distanceMM) ||
                 (reading.color !== null && typeof reading.color !== 'undefined')));
         const colorDescription = this.getColorName(reading.color);
+        const preferenceKey = this.getDisplayPreferenceKey(snapshot, port, reading, type);
+        const displayModes = this.getDisplayModes(type, reading, snapshot);
+        const selectedDisplayMode = this.getDisplayPreference(snapshot, port, reading, type);
+        const colorReceivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorReceivedAt') ?
+            reading.colorReceivedAt : receivedAt;
+        const colorFresh = Number.isFinite(colorReceivedAt) && isSpikeSensorSampleUsable(
+            this.getPortFreshness(port, {...reading, receivedAt: colorReceivedAt}, snapshot)
+        );
+        const rawColorReceivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorRawReceivedAt') ?
+            reading.colorRawReceivedAt : receivedAt;
+        const rawColorFresh = Number.isFinite(rawColorReceivedAt) && isSpikeSensorSampleUsable(
+            this.getPortFreshness(port, {...reading, receivedAt: rawColorReceivedAt}, snapshot)
+        );
         const speedUnit = motorValues && motorValues.speedUnit === 'percent-of-max' ?
             w.speedPercentUnit : motorValues && motorValues.speedUnit === 'degrees-per-second' ?
                 w.speedDegreesPerSecondUnit : '';
@@ -1281,11 +1521,28 @@ class SpikePrimeControlCenter extends React.Component {
                     <strong>{port}</strong>
                     <span>{reading.deviceName || this.getDeviceLabel(type, reading, w)}</span>
                 </div>
+                {displayModes.length > 1 ? (
+                    <label className={styles.portDisplaySelect}>
+                        <span>{w.portDisplay}</span>
+                        <select
+                            aria-label={`${port} ${w.portDisplay}`}
+                            data-preference-key={preferenceKey}
+                            onChange={this.handleDisplayPreferenceChanged}
+                            value={selectedDisplayMode}
+                        >
+                            {displayModes.map(mode => (
+                                <option
+                                    key={mode.value}
+                                    value={mode.value}
+                                >
+                                    {mode.label}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                ) : null}
                 {type === 'motor' && detected && hasNumber(motorValues.absoluteAngle) ? (
                     <div>{w.absoluteAngle}{': '}{withUnit(motorValues.absoluteAngle, '°')}</div>
-                ) : null}
-                {type === 'motor' && detected && hasNumber(motorValues.rawPosition) ? (
-                    <div>{w.absolutePositionRaw}{': '}{motorValues.rawPosition}{'°'}</div>
                 ) : null}
                 {type === 'motor' && detected && hasNumber(motorValues.countedPosition) ? (
                     <div>{w.countedAngle}{': '}{withUnit(motorValues.countedPosition, '°')}</div>
@@ -1297,10 +1554,11 @@ class SpikePrimeControlCenter extends React.Component {
                         motorValues.speed
                     }{speedUnit ? ` ${speedUnit}` : ''}</div>
                 ) : null}
-                {type === 'force' && detected ? (
-                    (this.state.displayMode === 'state' && typeof reading.pressed === 'boolean' ?
-                        <div>{reading.pressed ? w.pressed : w.released}</div> :
-                        hasNumber(reading.force) ? <div>{w.forceValue}{': '}{reading.force}</div> : null)
+                {type === 'force' && detected && hasNumber(reading.force) ? (
+                    <div>{w.forceValue}{': '}{reading.force}{'%'}</div>
+                ) : null}
+                {type === 'force' && detected && typeof reading.pressed === 'boolean' ? (
+                    <div>{reading.pressed ? w.pressed : w.released}</div>
                 ) : null}
                 {type === 'distance' && detected ? (
                     <div>
@@ -1325,17 +1583,16 @@ class SpikePrimeControlCenter extends React.Component {
                     </label>
                 ) : null}
                 {type === 'color' && detected ? (
-                    this.state.displayMode === 'state' ? (
-                        hasNumber(reading.reflection) ?
-                            <div>{w.reflection}{': '}{withUnit(reading.reflection, '%')}</div> : null
-                    ) : (
-                        <>
-                            {reading.color !== null && typeof reading.color !== 'undefined' ?
-                                <div>{w.colorValue}{': '}{colorDescription}</div> : null}
-                            {[reading.red, reading.green, reading.blue].every(hasNumber) ?
-                                <div>{w.rgb}{': '}{`${reading.red}, ${reading.green}, ${reading.blue}`}</div> : null}
-                        </>
-                    )
+                    <>
+                        {colorFresh && Number.isInteger(reading.color) && colorDescription ?
+                            <div>{w.colorValue}{': '}{colorDescription}{' ('}{reading.color}{')'}</div> : null}
+                        {Number.isFinite(reading.reflectionReceivedAt) && hasNumber(reading.reflection) ?
+                            <div>{w.reflection}{': '}{withUnit(reading.reflection, '%')}</div> : null}
+                        {rawColorFresh && [reading.red, reading.green, reading.blue].every(hasNumber) ?
+                            <div>
+                                {w.displayRawRGB}{': '}{`${reading.red}, ${reading.green}, ${reading.blue}`}
+                            </div> : null}
+                    </>
                 ) : null}
                 {type === 'matrix3' && detected && Array.isArray(reading.pixels) ?
                     <div>{w.matrix}{': '}{reading.pixels.length}</div> : null}
@@ -1542,16 +1799,6 @@ class SpikePrimeControlCenter extends React.Component {
                                     ))}
                                 </div>
                                 <h3 className={styles.sectionTitle}>{w.ports}</h3>
-                                <label className={styles.displayMode}>{w.displayMode}
-                                    <select
-                                        aria-label={w.displayMode}
-                                        onChange={this.handleDisplayModeChanged}
-                                        value={this.state.displayMode}
-                                    >
-                                        <option value="value">{w.valueMode}</option>
-                                        <option value="state">{w.stateMode}</option>
-                                    </select>
-                                </label>
                                 <div className={styles.portGrid}>
                                     {PORTS.filter(port => this.shouldShowPort(port, snapshot))
                                         .map(port => this.renderPortDetails(port, snapshot))}

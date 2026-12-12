@@ -172,11 +172,12 @@ describe('SPIKE control center with the actual extension source and Scratch VM',
 
             component.find('button[aria-label^="LEGO hub:"]').simulate('click');
             expect(component.text()).toContain('Connected · Fake SPIKE Prime');
-            expect(component.text()).toContain('Measured speed: 12 %');
+            expect(component.text()).toContain('Speed: 12 %');
             expect(component.text()).toContain('Force: 20');
-            expect(component.text()).toContain('APOS (0–359°): 318 °');
-            expect(component.text()).toContain('APOS raw (signed): -42°');
-            expect(component.text()).toContain('POS (cumulative): 1380 °');
+            expect(component.text()).toContain('Angle: 318 °');
+            expect(component.text()).toContain('Angle count: 1380 °');
+            expect(component.text()).not.toContain('APOS raw (signed)');
+            expect(component.text()).not.toContain('POS (cumulative)');
 
             component.unmount();
         }
@@ -240,8 +241,9 @@ describe('SPIKE control center with the actual extension source and Scratch VM',
             expect(component.find('[aria-label^="A:"]').prop('aria-label')).toContain('270°');
             expect(component.find('[aria-label^="A:"]').prop('aria-label')).not.toContain('1506°');
             component.find('button[aria-label^="LEGO hub:"]').simulate('click');
-            expect(component.text()).toContain('APOS raw (signed): -90°');
-            expect(component.text()).toContain('POS (cumulative): 1506 °');
+            expect(component.text()).toContain('Angle count: 1506 °');
+            expect(component.text()).not.toContain('APOS raw (signed)');
+            expect(component.text()).not.toContain('POS (cumulative)');
             component.unmount();
         }
     );

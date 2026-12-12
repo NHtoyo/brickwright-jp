@@ -39,6 +39,8 @@ describe('SPIKE Prime control center', () => {
             extensionId: 'spikeprime',
             hubRouterId: 'test-router',
             getState: jest.fn(() => snapshot),
+            setDisplayDemands: jest.fn(() => Promise.resolve(true)),
+            supports: jest.fn(() => true),
             connect: jest.fn(() => Promise.resolve()),
             setHubModel: jest.fn(model => {
                 snapshot = {...snapshot, selectedHubModel: model};
@@ -225,6 +227,7 @@ describe('SPIKE Prime control center', () => {
                     green: 10,
                     blue: 0,
                     reflection: 21,
+                    reflectionReceivedAt: Date.now(),
                     receivedAt: Date.now()
                 },
                 F: {
@@ -264,8 +267,7 @@ describe('SPIKE Prime control center', () => {
         expect(component.text()).not.toContain('10°');
         expect(component.text()).not.toContain('0 mm');
         expect(component.text()).toContain('力: 0');
-        component.find('select[aria-label="ポート表示"]').simulate('change', {target: {value: 'state'}});
-        component.update();
+        expect(component.find('select[aria-label="B 上部の表示"]')).toHaveLength(1);
         expect(component.text()).toContain('押されていません');
         expect(component.text()).toContain('反射光: 21 %');
         component.unmount();
@@ -306,10 +308,10 @@ describe('SPIKE Prime control center', () => {
 
     test.each([
         ['Prime', 'spike3', 'prime', ['A', 'B', 'C', 'D', 'E', 'F'], false, 'percent-of-max',
-            'Measured speed: 12 %'],
+            'Speed: 12 %'],
         ['Essential', 'lwp3', 'essential', ['A', 'B'], true, 'degrees-per-second',
-            'Derived speed (from POS): 12 °/s']
-    ])('%s displays normalized APOS separately from cumulative POS',
+            'Speed: 12 °/s']
+    ])('%s displays angle, angle count, and speed with user-facing labels',
         (name, protocol, model, ports, speedDerived, speedUnit, speedDescription) => {
         snapshot = {
             ...snapshot,
@@ -343,9 +345,10 @@ describe('SPIKE Prime control center', () => {
         expect(component.find('[aria-label^="A:"]').prop('aria-label')).not.toContain('1506°');
 
         component.find('button[aria-label^="LEGO hub:"]').simulate('click');
-        expect(component.text()).toContain('APOS (0–359°): 270 °');
-        expect(component.text()).toContain('APOS raw (signed): -90°');
-        expect(component.text()).toContain('POS (cumulative): 1506 °');
+        expect(component.text()).toContain('Angle: 270 °');
+        expect(component.text()).toContain('Angle count: 1506 °');
+        expect(component.text()).not.toContain('APOS raw (signed)');
+        expect(component.text()).not.toContain('POS (cumulative)');
         expect(component.text()).toContain(speedDescription);
         component.unmount();
     });
@@ -379,9 +382,9 @@ describe('SPIKE Prime control center', () => {
         expect(component.find('[aria-label^="A:"]').prop('aria-label')).toBe('A: 小型モーター');
         expect(component.find('[aria-label^="A:"]').prop('aria-label')).not.toContain('1506°');
         component.find('button[aria-expanded]').simulate('click');
-        expect(component.text()).not.toContain('APOS（0～359°）: —');
-        expect(component.text()).toContain('POS（累積角度）: 1506 °');
-        expect(component.text()).toContain('実測速度: 0 %');
+        expect(component.text()).toContain('角度カウント: 1506 °');
+        expect(component.text()).toContain('速度: 0 %');
+        expect(component.text()).not.toContain('APOS生値');
         expect(component.find('[aria-label^="A:"]').text()).toContain('小');
         expect(component.find('[aria-label^="A:"]').text()).not.toContain('小型モーター');
         component.unmount();
@@ -715,7 +718,7 @@ describe('SPIKE Prime control center', () => {
         );
 
         expect(strip.find('button')).toHaveLength(6);
-        expect(item('A').text()).toBe('A赤');
+        expect(item('A').text()).toBe('A9');
         expect(item('B').text()).toBe('B小184°');
         expect(item('C').text()).toBe('C中213°');
         expect(item('D').text()).toBe('D大270°');
@@ -762,6 +765,110 @@ describe('SPIKE Prime control center', () => {
         expect(item('C').text()).toBe('CM213°');
         expect(item('D').text()).toBe('DL270°');
         expect(strip.text()).not.toMatch(/Small motor|Medium motor|Large motor/);
+        component.unmount();
+    });
+
+    test('stores a separate display measurement per port and keeps it in the compact bar', async () => {
+        localStorage.clear();
+        const receivedAt = Date.now();
+        const portSensors = {
+            A: {
+                type: 'motor',
+                deviceType: 0x30,
+                absolutePosition: 90,
+                relativePosition: 450,
+                speed: 18,
+                speedUnit: 'percent-of-max',
+                power: 22,
+                receivedAt,
+                absolutePositionReceivedAt: receivedAt,
+                relativePositionReceivedAt: receivedAt,
+                speedReceivedAt: receivedAt,
+                powerReceivedAt: receivedAt
+            },
+            B: {
+                type: 'motor',
+                deviceType: 0x41,
+                absolutePosition: 45,
+                relativePosition: 405,
+                speed: 12,
+                speedUnit: 'percent-of-max',
+                receivedAt,
+                absolutePositionReceivedAt: receivedAt,
+                relativePositionReceivedAt: receivedAt,
+                speedReceivedAt: receivedAt
+            }
+        };
+        snapshot = {
+            ...snapshot,
+            connected: true,
+            protocol: 'spike3',
+            detectedHubModel: 'prime',
+            effectiveHubModel: 'prime',
+            portSensors,
+            diagnostics: {
+                portObservations: Object.fromEntries(Object.entries(portSensors).map(([port, reading]) => [port, {
+                    status: 'observed',
+                    lastObservedAt: receivedAt,
+                    type: reading.type,
+                    deviceType: reading.deviceType
+                }]))
+            }
+        };
+        api.getState.mockImplementation(() => snapshot);
+        const component = mount(<SpikePrimeControlCenter intl={{locale: 'en'}} vm={vm} />);
+        component.find('button[aria-label^="LEGO hub:"]').simulate('click');
+        const selector = component.find('select[aria-label="A Show in top bar"]');
+        expect(selector).toHaveLength(1);
+        await act(async () => {
+            selector.simulate('change', {target: {value: 'speed'}});
+            await Promise.resolve();
+        });
+        component.update();
+
+        expect(localStorage.getItem('brickwright.spikePrime.portDisplay.v1')).toContain('"prime:A:motor:48":"speed"');
+        expect(api.setDisplayDemands).toHaveBeenLastCalledWith(expect.objectContaining({
+            A: {type: 'motor', measurement: 'speed'},
+            B: {type: 'motor', measurement: 'angle'}
+        }));
+        expect(component.find('[aria-label^="A:"]').prop('aria-label')).toContain('18%');
+        expect(component.find('[aria-label^="B:"]').prop('aria-label')).toContain('45°');
+        component.unmount();
+    });
+
+    test('does not refresh a stale motor measurement from the port-wide timestamp', () => {
+        const receivedAt = Date.now();
+        snapshot = {
+            ...snapshot,
+            connected: true,
+            protocol: 'spike3',
+            detectedHubModel: 'prime',
+            effectiveHubModel: 'prime',
+            portSensors: {
+                A: {
+                    type: 'motor',
+                    deviceType: 0x30,
+                    absolutePosition: 90,
+                    absolutePositionReceivedAt: receivedAt - 10000,
+                    receivedAt
+                }
+            },
+            diagnostics: {
+                portObservations: {
+                    A: {
+                        status: 'observed',
+                        lastObservedAt: receivedAt,
+                        type: 'motor',
+                        deviceType: 0x30
+                    }
+                }
+            }
+        };
+        api.getState.mockImplementation(() => snapshot);
+        const component = mount(<SpikePrimeControlCenter intl={{locale: 'en'}} vm={vm} />);
+        const port = component.find('[aria-label^="A:"]');
+        expect(port).toHaveLength(1);
+        expect(port.prop('aria-label')).not.toContain('90°');
         component.unmount();
     });
 

@@ -378,6 +378,18 @@ function motorRecord({
   return bytes;
 }
 
+function colorRecord({port = 0, color = 9, red = 1023, green = 0, blue = 0} = {}) {
+  const record = new Uint8Array(9);
+  record[0] = 0x0c;
+  record[1] = port;
+  record[2] = color & 0xff;
+  const view = new DataView(record.buffer);
+  view.setUint16(3, red, true);
+  view.setUint16(5, green, true);
+  view.setUint16(7, blue, true);
+  return record;
+}
+
 function bytes(...parts) {
   return Uint8Array.from(parts.flatMap((part) => Array.from(part)));
 }
@@ -1490,6 +1502,35 @@ test("Prime getPosition uses signed APOS while speed remains a hub percentage", 
   assert.equal(state.ext.getSpeed({ PORT: "A" }), -126);
 });
 
+test("Prime color reports use numeric IDs, reject invalid colors, and retain fresh reflection", async () => {
+  const state = setup();
+  await connect(state);
+  const hub = state.ext._peripheral._spike3;
+  state.device.tx.emit(packMessage(notification(colorRecord({color: 9}))));
+  assert.equal(state.ext.getColor({PORT: "A"}), 9);
+  assert.equal(typeof state.ext.getColor({PORT: "A"}), "number");
+
+  hub._controllerReady = true;
+  hub._diagnostics.controllerStatus = "ready";
+  hub._handleTunnelMessage(controllerSensorTunnelMessage({
+    ports: {A: {reflection: 42}},
+  }));
+  const reflectionReceivedAt = hub.portValues.A.reflectionReceivedAt;
+  assert.equal(hub.portValues.A.reflection, 42);
+  assert.ok(Number.isFinite(reflectionReceivedAt));
+
+  state.device.tx.emit(packMessage(notification(colorRecord({color: 77}))));
+  assert.equal(state.ext.getColor({PORT: "A"}), "");
+  assert.equal(hub.portValues.A.colorStatus, "invalid");
+  assert.equal(hub.portValues.A.colorReceivedAt, null);
+  assert.equal(hub.portValues.A.colorRawValue, 77);
+  assert.equal(hub.portValues.A.reflection, 42);
+  assert.equal(hub.portValues.A.reflectionReceivedAt, reflectionReceivedAt);
+
+  state.device.tx.emit(packMessage(notification(motorRecord({port: 0}))));
+  assert.equal(Object.hasOwn(hub.portValues.A, "reflection"), false);
+});
+
 test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness", async () => {
   const state = setup();
   await connect(state);
@@ -1537,6 +1578,7 @@ test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness"
   state.ext._peripheral.portValues.B.receivedAt = Date.now() - 3000;
   state.ext._peripheral.portValues.C.receivedAt = Date.now() - 3000;
   state.ext._peripheral.portValues.A.receivedAt = Date.now() - 3000;
+  state.ext._peripheral.portValues.A.colorRawReceivedAt = Date.now() - 3000;
   state.ext._peripheral.portValues.D.receivedAt = Date.now() - 3000;
   assert.equal(ext.getAcceleration({AXIS: "z"}), "");
   assert.equal(ext.getAngle({AXIS: "yaw"}), "");
@@ -5957,7 +5999,9 @@ test("Essential sensor feeds update color, distance, and force reporters and hat
   device.emitLWP3([6, 0, 0x45, 1, 0xd2, 0x04]);
   await tick();
   assert.equal(ext._peripheral.portValues.A.color, 9);
-  assert.equal(ext.getColor({ PORT: "A" }), "red");
+  assert.equal(ext.getColor({ PORT: "A" }), 9);
+  assert.equal(typeof ext.getColor({PORT: "A"}), "number");
+  assert.equal(ext.isColor({PORT: "A", COLOR: "red"}), true);
   assert.equal(ext.whenColor({ PORT: "A", COLOR: "red" }), true);
   assert.equal(ext._peripheral.portValues.B.distanceMM, 1234);
   assert.equal(ext._peripheral.portValues.B.distance, 123.4);
@@ -5988,6 +6032,55 @@ test("Essential sensor feeds update color, distance, and force reporters and hat
   assert.equal(ext._peripheral.portValues.A.pressed, true);
   assert.equal(ext.whenForceSensor({ PORT: "A", STATE: "hard pressed" }), true);
   assert.equal(ext.whenForceSensor({ PORT: "A", STATE: "pressed" }), true);
+});
+
+test("Essential display measurement demand uses the scheduler without raising Scratch priority", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+  await tick();
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ), "color mode setup for display demand");
+  await acknowledgeEssentialColorMode(state, 0, 0);
+  const poll = ext._peripheral._essential._sensorPollStates.A;
+  const activeUntilBeforeDisplay = poll.activeUntil;
+
+  await ext._peripheral.setDisplayDemands({
+    A: {type: "color", measurement: "color"},
+  });
+  assert.equal(activeUntilBeforeDisplay, 0);
+  assert.equal(poll.activeUntil, 0, "display demand does not claim Scratch's high-priority lease");
+  assert.ok(poll.displayDemandUntil > ext._peripheral._essential._monotonicNow());
+  assert.equal(ext._peripheral._essential._devices.A.colorModes.displayColorMode, "color");
+
+  await ext._peripheral.setDisplayDemands({});
+  assert.equal(ext._peripheral._essential._devices.A.colorModes.displayDemandUntil, 0);
+});
+
+test("Essential display selection switches between verified POS and APOS without taking Scratch priority", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
+  await tick();
+  await acknowledgeEssentialApos(state, 0);
+  autoAcknowledgeEssentialPositionModes(state);
+  const poll = ext._peripheral._essential._sensorPollStates.A;
+
+  await ext._peripheral.setDisplayDemands({
+    A: {type: "motor", measurement: "angleCount"},
+  });
+  assert.equal(ext._peripheral._essential._portModes.A, 2);
+  assert.equal(ext._peripheral._essential._motorPositionModes.A.displayDemandStatus, "ready");
+  assert.equal(poll.activeUntil, 0, "display selection leaves Scratch's high-priority lease untouched");
+
+  await ext._peripheral.setDisplayDemands({
+    A: {type: "motor", measurement: "angle"},
+  });
+  assert.equal(ext._peripheral._essential._portModes.A, 3);
+  assert.equal(ext._peripheral._essential._motorPositionModes.A.displayDemandStatus, "ready");
 });
 
 test("Essential Port Information requests enforce rolling hub and per-port limits at GATT writes", async () => {
@@ -6514,7 +6607,7 @@ test("Essential RGB I mode decodes exact RAW values and normalizes getRawColor25
     "COLOR-only demand remains in mode 0");
   device.emitLWP3([5, 0, 0x45, portId, 9]);
   await tick();
-  assert.equal(ext.getColor({PORT: "A"}), "red");
+  assert.equal(ext.getColor({PORT: "A"}), 9);
   state.ext._peripheral._essential._sensorEdges.clear();
 
   ext.getRawColor255({PORT: "A", CHANNEL: "red"});
@@ -6565,8 +6658,45 @@ test("Essential RGB I mode decodes exact RAW values and normalizes getRawColor25
   assert.equal(essential._portValues.A.color, 8);
   assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), "",
     "fresh COLOR samples do not make the previous RAW value look current");
-  assert.equal(essential._sensorEdges.has("color:A:orange"), false,
+  assert.equal(essential._sensorEdges.has("color:A:8"), false,
     "the first COLOR sample after returning from RGB I is only a new baseline");
+});
+
+test("Essential color values reject invalid IDs and share numeric color matching", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  const portId = 0;
+  device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
+  await tick();
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === portId && message[4] === 0
+  ), "color mode setup for invalid-ID test");
+  await acknowledgeEssentialColorMode(state, portId, 0);
+  await tick();
+
+  device.emitLWP3([5, 0, 0x45, portId, 77]);
+  await tick();
+  assert.equal(ext._peripheral.portValues.A.color, null);
+  assert.equal(ext._peripheral.portValues.A.colorRawValue, 77);
+  assert.equal(ext._peripheral.portValues.A.colorStatus, "invalid");
+  assert.equal(ext._peripheral.portValues.A.colorReceivedAt, null);
+  assert.equal(ext.getColor({PORT: "A"}), "");
+  assert.equal(ext.isColor({PORT: "A", COLOR: "none"}), false);
+  assert.equal(ext._peripheral._essential._sensorEdges.has("color:A:-1"), false);
+
+  device.emitLWP3([5, 0, 0x45, portId, 4]);
+  await tick();
+  assert.equal(ext.getColor({PORT: "A"}), 4);
+  assert.equal(ext.isColor({PORT: "A", COLOR: "cyan"}), true);
+  assert.equal(ext.isColor({PORT: "A", COLOR: "azure"}), true);
+  assert.equal(ext.whenColor({PORT: "A", COLOR: "cyan"}), true);
+
+  device.emitLWP3([5, 0, 0x45, portId, 255]);
+  await tick();
+  assert.equal(ext.getColor({PORT: "A"}), -1);
+  assert.equal(ext.isColor({PORT: "A", COLOR: "none"}), true);
+  assert.equal(ext.whenColor({PORT: "A", COLOR: "none"}), true);
 });
 
 test("Essential RAW color remains metadata-pending until all four mode-5 descriptors arrive", async () => {
