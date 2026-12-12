@@ -8,7 +8,7 @@
     position: absolute;
     z-index: 50;
     top: 4px;
-    width: max-content;
+    width: 720px;
 }
 
 .compact-line {
@@ -27,13 +27,13 @@
 .connected-ports {
     align-items: center;
     display: flex;
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     gap: 4px;
     max-width: calc(100% - 36px);
     min-width: 0;
     overflow-x: auto;
     overflow-y: hidden;
-    pointer-events: none;
+    pointer-events: auto;
     scrollbar-width: thin;
     overscroll-behavior-inline: contain;
     order: 1;
@@ -69,11 +69,12 @@
     color: #334155;
     cursor: pointer;
     display: flex;
+    flex: 0 0 auto;
     font: inherit;
     font-size: 0.7rem;
     gap: 4px;
     line-height: 1;
-    min-width: 0;
+    min-width: max-content;
     padding: 3px 7px 3px 4px;
     pointer-events: auto;
     white-space: nowrap;
@@ -112,18 +113,18 @@
 }
 
 .port-value {
+    flex: 0 0 auto;
     font-variant-numeric: tabular-nums;
     font-weight: 700;
-    max-width: 105px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-width: none;
+    overflow: visible;
     white-space: nowrap;
 }
 
-.port-name {
-    max-width: 110px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.port-motor-size {
+    flex: 0 0 auto;
+    font-weight: 700;
+    white-space: nowrap;
 }
 
 .display-mode {
@@ -614,7 +615,4 @@
         max-width: 100%;
     }
 
-    .live-port .port-value {
-        max-width: 78px;
-    }
 }

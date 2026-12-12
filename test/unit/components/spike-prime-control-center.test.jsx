@@ -252,7 +252,7 @@ describe('SPIKE Prime control center', () => {
                 vm={vm}
             />
         );
-        expect(component.text()).not.toContain('0%');
+        expect(component.text()).toContain('0%');
         expect(component.text()).not.toContain('機器未接続');
         expect(component.text()).not.toMatch(/古い値|更新遅延|更新停止|最終受信|測定待ち|接続状態不明/);
         expect(component.find('section[aria-label="LEGO ハブ"]')).toHaveLength(0);
@@ -382,7 +382,8 @@ describe('SPIKE Prime control center', () => {
         expect(component.text()).not.toContain('APOS（0～359°）: —');
         expect(component.text()).toContain('POS（累積角度）: 1506 °');
         expect(component.text()).toContain('実測速度: 0 %');
-        expect(component.find('[aria-label^="A:"]').text()).toContain('小型モーター');
+        expect(component.find('[aria-label^="A:"]').text()).toContain('小');
+        expect(component.find('[aria-label^="A:"]').text()).not.toContain('小型モーター');
         component.unmount();
     });
 
@@ -677,6 +678,90 @@ describe('SPIKE Prime control center', () => {
         expect(strip.length).toBe(1);
         expect(hub.length).toBe(1);
         expect(strip.getDOMNode().parentElement.lastElementChild).toBe(hub.getDOMNode());
+        component.unmount();
+    });
+
+    test('compact port bar shows short motor sizes and complete readings without sensor names', () => {
+        const receivedAt = Date.now();
+        const portSensors = {
+            A: {type: 'color', deviceType: 61, color: 9, receivedAt},
+            B: {type: 'motor', deviceType: 0x41, absolutePosition: 184, receivedAt},
+            C: {type: 'motor', deviceType: 0x30, absolutePosition: 213, receivedAt},
+            D: {type: 'motor', deviceType: 0x31, absolutePosition: 270, receivedAt},
+            E: {type: 'distance', deviceType: 62, distanceMM: 150, receivedAt},
+            F: {type: 'force', deviceType: 63, force: 52, pressed: true, receivedAt}
+        };
+        snapshot = {
+            ...snapshot,
+            connected: true,
+            protocol: 'spike3',
+            detectedHubModel: 'prime',
+            effectiveHubModel: 'prime',
+            portSensors,
+            diagnostics: {
+                portObservations: Object.fromEntries(Object.entries(portSensors).map(([port, reading]) => [port, {
+                    status: 'observed',
+                    lastObservedAt: receivedAt,
+                    type: reading.type,
+                    deviceType: reading.deviceType
+                }]))
+            }
+        };
+        api.getState.mockImplementation(() => snapshot);
+        const component = mount(<SpikePrimeControlCenter intl={{locale: 'ja-JP'}} vm={vm} />);
+        const strip = component.find('[aria-label="ポート"]');
+        const item = port => strip.find('button').filterWhere(button =>
+            button.prop('aria-label')?.startsWith(`${port}:`)
+        );
+
+        expect(strip.find('button')).toHaveLength(6);
+        expect(item('A').text()).toBe('A赤');
+        expect(item('B').text()).toBe('B小184°');
+        expect(item('C').text()).toBe('C中213°');
+        expect(item('D').text()).toBe('D大270°');
+        expect(item('E').text()).toBe('E150 mm');
+        expect(item('F').text()).toBe('F52%');
+        expect(strip.text()).not.toMatch(/カラーセンサー|距離センサー|フォースセンサー|小型モーター|中型モーター|大型モーター/);
+        expect(item('B').prop('aria-label')).toContain('小型モーター');
+        expect(item('A').prop('title')).toContain('カラーセンサー');
+        component.unmount();
+    });
+
+    test('compact port bar uses short English motor sizes', () => {
+        const receivedAt = Date.now();
+        const portSensors = {
+            B: {type: 'motor', deviceType: 0x41, absolutePosition: 184, receivedAt},
+            C: {type: 'motor', deviceType: 0x30, absolutePosition: 213, receivedAt},
+            D: {type: 'motor', deviceType: 0x31, absolutePosition: 270, receivedAt}
+        };
+        snapshot = {
+            ...snapshot,
+            connected: true,
+            protocol: 'spike3',
+            detectedHubModel: 'prime',
+            effectiveHubModel: 'prime',
+            availablePorts: ['A', 'B', 'C', 'D', 'E', 'F'],
+            portSensors,
+            diagnostics: {
+                portObservations: Object.fromEntries(Object.entries(portSensors).map(([port, reading]) => [port, {
+                    status: 'observed',
+                    lastObservedAt: receivedAt,
+                    type: reading.type,
+                    deviceType: reading.deviceType
+                }]))
+            }
+        };
+        api.getState.mockImplementation(() => snapshot);
+        const component = mount(<SpikePrimeControlCenter intl={{locale: 'en'}} vm={vm} />);
+        const strip = component.find('[aria-label="Ports"]');
+        const item = port => strip.find('button').filterWhere(button =>
+            button.prop('aria-label')?.startsWith(`${port}:`)
+        );
+
+        expect(item('B').text()).toBe('BS184°');
+        expect(item('C').text()).toBe('CM213°');
+        expect(item('D').text()).toBe('DL270°');
+        expect(strip.text()).not.toMatch(/Small motor|Medium motor|Large motor/);
         component.unmount();
     });
 

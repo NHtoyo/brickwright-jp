@@ -99,6 +99,9 @@ const words = {
         motorSmall: 'Small motor',
         motorMedium: 'Medium motor',
         motorLarge: 'Large motor',
+        motorSmallShort: 'S',
+        motorMediumShort: 'M',
+        motorLargeShort: 'L',
         color: 'Color sensor',
         distance: 'Distance sensor',
         force: 'Force sensor',
@@ -223,6 +226,9 @@ const words = {
         motorSmall: '小型モーター',
         motorMedium: '中型モーター',
         motorLarge: '大型モーター',
+        motorSmallShort: '小',
+        motorMediumShort: '中',
+        motorLargeShort: '大',
         color: 'カラーセンサー',
         distance: '距離センサー',
         force: 'フォースセンサー',
@@ -1124,6 +1130,14 @@ class SpikePrimeControlCenter extends React.Component {
             type === 'force' ? w.force : type === 'matrix3' ? w.matrix : w.unknownDevice;
     }
 
+    getMotorSizeLabel (reading, w) {
+        const deviceType = Number(reading && (reading.motorType ?? reading.deviceType));
+        if (deviceType === 0x30) return w.motorMediumShort;
+        if (deviceType === 0x31) return w.motorLargeShort;
+        if (deviceType === 0x41) return w.motorSmallShort;
+        return null;
+    }
+
     getPortFreshness (port, reading, snapshot) {
         const schedulerPort = snapshot && snapshot.diagnostics && snapshot.diagnostics.sensorScheduler &&
             snapshot.diagnostics.sensorScheduler.ports && snapshot.diagnostics.sensorScheduler.ports[port];
@@ -1184,6 +1198,7 @@ class SpikePrimeControlCenter extends React.Component {
             hasNumber(motorValues.speed)
         )));
         const deviceLabel = this.getDeviceLabel(type, reading, w);
+        const motorSizeLabel = type === 'motor' ? this.getMotorSizeLabel(reading, w) : null;
         let value = null;
         if (detected && type === 'distance' && reading.quality === 'out-of-range') {
             value = w.outOfRange;
@@ -1192,7 +1207,7 @@ class SpikePrimeControlCenter extends React.Component {
         } else if (detected && type === 'force' && this.state.displayMode === 'state' &&
             typeof reading.pressed === 'boolean') {
             value = reading.pressed ? w.pressed : w.released;
-        } else if (detected && type === 'force' && hasNumber(reading.force)) value = String(reading.force);
+        } else if (detected && type === 'force' && hasNumber(reading.force)) value = `${reading.force}%`;
         else if (detected && type === 'distance' && hasNumber(reading.distanceMM ?? reading.distance)) {
             value = `${reading.distanceMM ?? reading.distance} mm`;
         } else if (detected && type === 'color' && reading.color !== null && typeof reading.color !== 'undefined') {
@@ -1215,7 +1230,7 @@ class SpikePrimeControlCenter extends React.Component {
             >
                 <span className={styles.portIcon}><HardwareIcon type={iconType} /></span>
                 <span className={styles.portIdentity}><strong>{port}</strong></span>
-                <span className={styles.portName}>{deviceLabel}</span>
+                {motorSizeLabel ? <span className={styles.portMotorSize}>{motorSizeLabel}</span> : null}
                 {value === null ? null : <span className={styles.portValue}>{value}</span>}
             </button>
         );
