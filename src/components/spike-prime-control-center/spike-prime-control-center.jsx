@@ -918,12 +918,13 @@ class SpikePrimeControlCenter extends React.Component {
         } else if (type === 'force') {
             if (mode === 'pressed' && typeof reading.pressed === 'boolean') {
                 value = reading.pressed ? this.getWords().pressed : this.getWords().released;
-            } else if (mode === 'force' && hasNumber(reading.force)) {
-                value = `${reading.force}%`;
+            } else if (mode === 'force' && hasNumber(reading.forceNewtons)) {
+                value = `${reading.forceNewtons} N`;
             }
         } else if (type === 'distance' && mode === 'distance') {
-            const distance = reading.distanceMM ?? reading.distance;
-            if (hasNumber(distance)) value = `${distance} mm`;
+            const distanceCm = hasNumber(reading.distance) ? reading.distance :
+                hasNumber(reading.distanceMM) ? reading.distanceMM / 10 : null;
+            if (hasNumber(distanceCm)) value = `${distanceCm} cm`;
         } else if ((type === 'matrix3' || type === 'matrix5') && mode === 'matrix' && Array.isArray(reading.pixels)) {
             value = reading.pixels.some(pixel => Number(pixel) > 0) ? 'ON' : 'OFF';
         }
@@ -1382,9 +1383,15 @@ class SpikePrimeControlCenter extends React.Component {
             snapshot.diagnostics.sensorScheduler.ports && snapshot.diagnostics.sensorScheduler.ports[port];
         const demandPort = snapshot && snapshot.diagnostics && snapshot.diagnostics.sensorDemand &&
             snapshot.diagnostics.sensorDemand.ports && snapshot.diagnostics.sensorDemand.ports[port];
-        const active = Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.active) ||
-            Boolean(schedulerPort && schedulerPort.active) || Boolean(demandPort && demandPort.active);
-        return getSpikeSensorFreshness(reading && reading.receivedAt, this.state.now, active);
+        const scratchActive = Boolean(schedulerPort && schedulerPort.scratchDemandActive) ||
+            Boolean(demandPort && demandPort.active) ||
+            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.scratchDemandActive);
+        const displayActive = Boolean(schedulerPort && schedulerPort.displayDemandActive) ||
+            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.displayDemandActive);
+        const legacyActive = Boolean(schedulerPort && schedulerPort.active) ||
+            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.active);
+        const requestSource = scratchActive ? 'scratch' : displayActive ? 'display' : legacyActive;
+        return getSpikeSensorFreshness(reading && reading.receivedAt, this.state.now, requestSource);
     }
 
     getMotorPositionValues (reading, motor) {
@@ -1494,7 +1501,7 @@ class SpikePrimeControlCenter extends React.Component {
                 hasNumber(reading.relativePosition) || hasNumber(reading.absolutePosition) ||
                 (motorValues && (hasNumber(motorValues.absoluteAngle) ||
                     hasNumber(motorValues.countedPosition) || hasNumber(motorValues.speed))) ||
-                hasNumber(reading.force) || hasNumber(reading.distanceMM) ||
+                hasNumber(reading.forceNewtons) || hasNumber(reading.distanceMM) ||
                 (reading.color !== null && typeof reading.color !== 'undefined')));
         const colorDescription = this.getColorName(reading.color);
         const preferenceKey = this.getDisplayPreferenceKey(snapshot, port, reading, type);
@@ -1555,8 +1562,8 @@ class SpikePrimeControlCenter extends React.Component {
                         motorValues.speed
                     }{speedUnit ? ` ${speedUnit}` : ''}</div>
                 ) : null}
-                {type === 'force' && detected && hasNumber(reading.force) ? (
-                    <div>{w.forceValue}{': '}{reading.force}{'%'}</div>
+                {type === 'force' && detected && hasNumber(reading.forceNewtons) ? (
+                    <div>{w.forceValue}{': '}{reading.forceNewtons}{' N'}</div>
                 ) : null}
                 {type === 'force' && detected && typeof reading.pressed === 'boolean' ? (
                     <div>{reading.pressed ? w.pressed : w.released}</div>
@@ -1564,8 +1571,11 @@ class SpikePrimeControlCenter extends React.Component {
                 {type === 'distance' && detected ? (
                     <div>
                         {reading.quality === 'out-of-range' ? w.outOfRange :
-                            hasNumber(reading.distanceMM ?? reading.distance) ?
-                                `${w.distanceValue}: ${withUnit(reading.distanceMM ?? reading.distance, 'mm')}` : null}
+                            hasNumber(reading.distance) || hasNumber(reading.distanceMM) ?
+                                `${w.distanceValue}: ${withUnit(
+                                    hasNumber(reading.distance) ? reading.distance : reading.distanceMM / 10,
+                                    'cm'
+                                )}` : null}
                     </div>
                 ) : null}
                 {type === 'distance' && effectiveModel === 'essential' ? (

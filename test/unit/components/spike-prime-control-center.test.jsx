@@ -217,6 +217,9 @@ describe('SPIKE Prime control center', () => {
                 A: {
                     type: 'force',
                     force: 0,
+                    forcePercent: 0,
+                    forceNewtons: 0,
+                    forceUnit: 'N',
                     pressed: false,
                     receivedAt: Date.now()
                 },
@@ -255,7 +258,7 @@ describe('SPIKE Prime control center', () => {
                 vm={vm}
             />
         );
-        expect(component.text()).toContain('0%');
+        expect(component.text()).toContain('0 N');
         expect(component.text()).not.toContain('機器未接続');
         expect(component.text()).not.toMatch(/古い値|更新遅延|更新停止|最終受信|測定待ち|接続状態不明/);
         expect(component.find('section[aria-label="LEGO ハブ"]')).toHaveLength(0);
@@ -691,8 +694,11 @@ describe('SPIKE Prime control center', () => {
             B: {type: 'motor', deviceType: 0x41, absolutePosition: 184, receivedAt},
             C: {type: 'motor', deviceType: 0x30, absolutePosition: 213, receivedAt},
             D: {type: 'motor', deviceType: 0x31, absolutePosition: 270, receivedAt},
-            E: {type: 'distance', deviceType: 62, distanceMM: 150, receivedAt},
-            F: {type: 'force', deviceType: 63, force: 52, pressed: true, receivedAt}
+            E: {type: 'distance', deviceType: 62, distance: 15, distanceMM: 150, receivedAt},
+            F: {
+                type: 'force', deviceType: 63, force: 52, forcePercent: 52,
+                forceNewtons: 5.2, forceUnit: 'N', pressed: true, receivedAt
+            }
         };
         snapshot = {
             ...snapshot,
@@ -722,8 +728,8 @@ describe('SPIKE Prime control center', () => {
         expect(item('B').text()).toBe('B小184°');
         expect(item('C').text()).toBe('C中213°');
         expect(item('D').text()).toBe('D大270°');
-        expect(item('E').text()).toBe('E150 mm');
-        expect(item('F').text()).toBe('F52%');
+        expect(item('E').text()).toBe('E15 cm');
+        expect(item('F').text()).toBe('F5.2 N');
         expect(strip.text()).not.toMatch(/カラーセンサー|距離センサー|フォースセンサー|小型モーター|中型モーター|大型モーター/);
         expect(item('B').prop('aria-label')).toContain('小型モーター');
         expect(item('A').prop('title')).toContain('カラーセンサー');

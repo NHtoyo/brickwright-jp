@@ -2129,6 +2129,13 @@
   const LWP3_POSITION_CACHE_MAX_AGE_MS = 120;
   const LWP3_SENSOR_ACTIVE_FRESH_MS = 150;
   const LWP3_SENSOR_IDLE_STALE_MS = 500;
+  const LWP3_SENSOR_SCRATCH_TARGET_MS = 25;
+  const LWP3_SENSOR_DISPLAY_TARGET_MS = 75;
+  const LWP3_SENSOR_IDLE_TARGET_MS = 200;
+  const LWP3_SENSOR_SCRATCH_POLL_STALE_MS = 50;
+  const LWP3_SENSOR_DISPLAY_POLL_STALE_MS = 75;
+  const LWP3_SENSOR_IDLE_POLL_STALE_MS = 200;
+  const LWP3_SENSOR_MODE_FRAME_LIMIT = 128;
 
   const LWP3_DEVICE_TYPES = Object.freeze({
     [LWP3.DEVICE_SPIKE_MEDIUM_MOTOR]: Object.freeze({
@@ -4824,11 +4831,17 @@ continuous_sensor_loop()
             };
             break;
           case 63:
-            this._portValues[port] = {
-              type: "force",
-              force: values[0],
-              pressed: values[1] > 0,
-            };
+            {
+              const force = values[0];
+              this._portValues[port] = {
+                type: "force",
+                force,
+                forcePercent: force,
+                forceNewtons: force / 10,
+                forceUnit: "N",
+                pressed: values[1] > 0,
+              };
+            }
             break;
           default:
             this._portValues[port] = { type: "unknown" };
@@ -10739,12 +10752,20 @@ continuous_sensor_loop()
             if (!need(4, "force")) return;
             const port = readPort();
             if (!port) return;
+            const force = data[offset + 2];
+            if (force > 100) {
+              fail("force record contains value outside 0..100", offset);
+              return;
+            }
             stagePort(
               port,
               "force",
               {
                 type: "force",
-                force: data[offset + 2],
+                force,
+                forcePercent: force,
+                forceNewtons: force / 10,
+                forceUnit: "N",
                 pressed: data[offset + 3] === 1,
                 receivedAt,
               },
@@ -10937,6 +10958,7 @@ continuous_sensor_loop()
       this._motorAngleGenerations = {};
       this._sensorEdges = new Set();
       this._recentProtocolFrames = [];
+      this._sensorModeProtocolFrames = [];
       this._lastCommunicationError = null;
       this._lastUnsupportedOperation = null;
       this._lastDeviceError = null;
@@ -11112,6 +11134,20 @@ continuous_sensor_loop()
           this._recentProtocolFrames.length - LWP3_DIAGNOSTIC_FRAME_LIMIT
         );
       }
+      const isModeSetupFrame = direction === "tx"
+        ? [LWP3.PORT_MODE_INFORMATION_REQUEST, LWP3.PORT_INPUT_FORMAT_SETUP_SINGLE,
+          LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED].includes(type)
+        : [LWP3.PORT_MODE_INFORMATION, LWP3.PORT_INPUT_FORMAT,
+          LWP3.PORT_INPUT_FORMAT_COMBINED].includes(type);
+      if (isModeSetupFrame) {
+        this._sensorModeProtocolFrames.push(record);
+        if (this._sensorModeProtocolFrames.length > LWP3_SENSOR_MODE_FRAME_LIMIT) {
+          this._sensorModeProtocolFrames.splice(
+            0,
+            this._sensorModeProtocolFrames.length - LWP3_SENSOR_MODE_FRAME_LIMIT
+          );
+        }
+      }
       return record;
     }
 
@@ -11148,6 +11184,9 @@ continuous_sensor_loop()
             state: poll.state,
             currentPollIntervalMs: poll.currentPollIntervalMs,
             active: monotonicNow < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0),
+            scratchDemandActive: monotonicNow < (poll.activeUntil || 0),
+            displayDemandActive: monotonicNow < (poll.displayDemandUntil || 0),
+            demandSource: this._sensorPollDemandSource(poll, monotonicNow),
             communicationState: poll.communicationState,
             lastError: poll.lastError,
             lastPollObservation: poll.lastPollObservation || null
@@ -11164,6 +11203,107 @@ continuous_sensor_loop()
               colorModeMetadata: this._devices[port].modeMetadata?.[5] || null,
             } : {}),
             ...(telemetry ? {sensorTelemetry: telemetry} : {})
+          }];
+        })
+      );
+      const portModeDiagnostics = Object.fromEntries(
+        Object.entries(this._devices).map(([port, device]) => {
+          const poll = this._sensorPollStates[port];
+          const reading = this._portValues[port] || {};
+          const inputFormat = this._inputFormats[port];
+          const demand = poll?.displayDemand || null;
+          const demandActive = Boolean(demand && monotonicNow < (poll.displayDemandUntil || 0));
+          let value = null;
+          let receivedAt = null;
+          if (demand?.type === "motor") {
+            const relative = demand.measurement === "angleCount" || demand.measurement === "speed";
+            value = demand.measurement === "angle" ? reading.absolutePosition
+              : demand.measurement === "angleCount" ? reading.relativePosition
+                : demand.measurement === "speed" ? reading.speed
+                  : demand.measurement === "power" ? reading.power : null;
+            receivedAt = demand.measurement === "angle" ? reading.absolutePositionReceivedAt
+              : demand.measurement === "angleCount" ? reading.relativePositionReceivedAt
+                : demand.measurement === "speed" ? reading.speedReceivedAt
+                  : demand.measurement === "power" ? reading.powerReceivedAt : null;
+            if (relative && !Number.isFinite(receivedAt)) receivedAt = reading.receivedAt;
+          } else if (demand?.type === "color") {
+            if (demand.measurement === "color") {
+              value = reading.color;
+              receivedAt = reading.colorReceivedAt;
+            } else if (demand.measurement === "reflection") {
+              value = reading.reflection;
+              receivedAt = reading.reflectionReceivedAt;
+            } else if (["rgbRaw", "rgb255", "red255", "green255", "blue255"].includes(demand.measurement)) {
+              value = [reading.red, reading.green, reading.blue, reading.intensity];
+              receivedAt = reading.colorRawReceivedAt;
+            }
+          } else if (demand?.type === "force") {
+            value = reading.forceNewtons;
+            receivedAt = reading.receivedAt;
+          } else if (demand?.type === "distance") {
+            value = reading.distanceMM;
+            receivedAt = reading.receivedAt;
+          } else if (demand?.type === "matrix3" || demand?.type === "matrix5") {
+            value = reading.pixels;
+            receivedAt = reading.receivedAt;
+          }
+          const valueAvailable = Array.isArray(value)
+            ? value.length > 0 && value.every(Number.isFinite)
+            : Number.isFinite(value) || typeof value === "boolean";
+          const sampleAgeMs = Number.isFinite(receivedAt)
+            ? Math.max(0, Date.now() - receivedAt)
+            : null;
+          let displayReason = "no-display-demand";
+          if (demandActive && demand.type !== device.type) displayReason = "device-type-mismatch";
+          else if (demandActive && inputFormat?.status !== "acknowledged") displayReason = "input-format-not-acknowledged";
+          else if (demandActive && device.type === "color" && device.colorModes?.switchState !== "ready") displayReason = "color-mode-not-ready";
+          else if (demandActive && device.type === "motor" && this._motorPositionModes[port]?.displayDemandStatus !== "ready") displayReason = "motor-mode-not-ready";
+          else if (demandActive && !Number.isFinite(receivedAt)) displayReason = "measurement-not-received";
+          else if (demandActive && sampleAgeMs > 1000) displayReason = "measurement-stale";
+          else if (demandActive && (!valueAvailable || ["invalid", "out-of-range", "measurement-unavailable"].includes(reading.quality))) displayReason = "measurement-invalid-or-unavailable";
+          else if (demandActive) displayReason = "visible";
+          const modeMetadata = Object.fromEntries(
+            Object.entries(device.modeMetadata || {}).map(([mode, metadata]) => [mode, {
+              name: metadata.name || null,
+              symbol: metadata.symbol || null,
+              mapping: metadata.mapping ? {...metadata.mapping} : null,
+              rawRange: metadata.rawRange ? {...metadata.rawRange} : null,
+              pctRange: metadata.pctRange ? {...metadata.pctRange} : null,
+              siRange: metadata.siRange ? {...metadata.siRange} : null,
+              format: metadata.format ? {...metadata.format} : null,
+            }])
+          );
+          const requests = this._modeInfoRequests[port] || {};
+          return [port, {
+            deviceType: device.deviceType,
+            deviceKind: device.type,
+            attachmentId: device.attachmentId,
+            acknowledgedMode: Number.isInteger(this._portModes[port]) ? this._portModes[port] : null,
+            inputFormat: inputFormat ? {
+              mode: inputFormat.mode,
+              delta: inputFormat.delta,
+              notificationEnabled: inputFormat.notificationEnabled,
+              status: inputFormat.status,
+              requestedAt: inputFormat.requestedAt,
+              acknowledgedAt: inputFormat.acknowledgedAt || null,
+              response: inputFormat.response ? {...inputFormat.response} : null,
+            } : null,
+            modeRequests: Object.fromEntries(Object.entries(requests).map(([key, request]) => [key, {
+              status: request.status,
+              requestedAt: request.requestedAt || null,
+              receivedAt: request.receivedAt || null,
+              error: request.error || null,
+            }])),
+            modeMetadata,
+            displayDemand: {
+              requested: Boolean(demand),
+              active: demandActive,
+              measurement: demand?.measurement || null,
+              reason: displayReason,
+              value: valueAvailable ? value : null,
+              receivedAt: Number.isFinite(receivedAt) ? receivedAt : null,
+              ageMs: sampleAgeMs,
+            },
           }];
         })
       );
@@ -11198,14 +11338,19 @@ continuous_sensor_loop()
           }])
         ),
         motorPositionModes: this._getMotorPositionModeDiagnostics(),
+        portModeDiagnostics,
         lastPortValueDiagnostic: this._lastPortValueDiagnostic
           ? JSON.parse(JSON.stringify(this._lastPortValueDiagnostic))
           : null,
         sensorScheduler: {
           activePollLimitPerSecond: 40,
           perPortPollLimitPerSecond: 30,
-          activeTargetIntervalMs: 75,
-          idleTargetIntervalMs: 200,
+          scratchTargetIntervalMs: LWP3_SENSOR_SCRATCH_TARGET_MS,
+          displayTargetIntervalMs: LWP3_SENSOR_DISPLAY_TARGET_MS,
+          idleTargetIntervalMs: LWP3_SENSOR_IDLE_TARGET_MS,
+          scratchPollStaleThresholdMs: LWP3_SENSOR_SCRATCH_POLL_STALE_MS,
+          displayPollStaleThresholdMs: LWP3_SENSOR_DISPLAY_POLL_STALE_MS,
+          idlePollStaleThresholdMs: LWP3_SENSOR_IDLE_POLL_STALE_MS,
           readTimeoutMs: 250,
           ports: Object.fromEntries(Object.entries(this._sensorPollStates).map(([port, poll]) => [port, {
             connectionGeneration: poll.connectionGeneration,
@@ -11213,6 +11358,10 @@ continuous_sensor_loop()
             attachmentId: poll.attachmentId,
             mode: poll.mode,
             active: monotonicNow < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0),
+            scratchDemandActive: monotonicNow < (poll.activeUntil || 0),
+            displayDemandActive: monotonicNow < (poll.displayDemandUntil || 0),
+            demandSource: this._sensorPollDemandSource(poll, monotonicNow),
+            requestPriority: this._sensorPollPriority(poll, monotonicNow),
             targetIntervalMs: this._pollTargetInterval(poll, monotonicNow),
             lastSampleAgeMs: Number.isFinite(poll.lastSampleMonotonicAt)
               ? Math.max(0, monotonicNow - poll.lastSampleMonotonicAt)
@@ -11243,6 +11392,10 @@ continuous_sensor_loop()
           }]))
         },
         recentProtocolFrames: this._recentProtocolFrames.map((frame) => ({
+          ...frame,
+          error: frame.error ? { ...frame.error } : undefined,
+        })),
+        sensorModeProtocolFrames: this._sensorModeProtocolFrames.map((frame) => ({
           ...frame,
           error: frame.error ? { ...frame.error } : undefined,
         })),
@@ -11951,6 +12104,8 @@ continuous_sensor_loop()
         mode,
         modeGeneration: this._sensorModeGenerations[port] || 0,
         activeUntil: 0,
+        displayDemandUntil: 0,
+        displayDemand: null,
         nextDueAt: this._monotonicNow() + 200,
         pending: null,
         state: "IDLE",
@@ -11977,10 +12132,30 @@ continuous_sensor_loop()
       this._scheduleSensorPoll();
     }
 
+    _sensorPollDemandSource(poll, now = this._monotonicNow()) {
+      if (now < (poll?.activeUntil || 0)) return "scratch";
+      if (now < (poll?.displayDemandUntil || 0)) return "display";
+      return "idle";
+    }
+
+    _sensorPollPriority(poll, now = this._monotonicNow()) {
+      const source = this._sensorPollDemandSource(poll, now);
+      return source === "scratch" ? 30 : source === "display" ? 20 : 10;
+    }
+
+    _sensorPollStabilityFreshnessLimit(poll, now = this._monotonicNow()) {
+      return this._sensorPollDemandSource(poll, now) === "idle"
+        ? LWP3_SENSOR_IDLE_STALE_MS
+        : 300;
+    }
+
     _pollTargetInterval(poll, now = this._monotonicNow()) {
-      return now < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0)
-        ? 75
-        : 200;
+      const source = this._sensorPollDemandSource(poll, now);
+      return source === "scratch"
+        ? LWP3_SENSOR_SCRATCH_TARGET_MS
+        : source === "display"
+          ? LWP3_SENSOR_DISPLAY_TARGET_MS
+          : LWP3_SENSOR_IDLE_TARGET_MS;
     }
 
     _cancelSensorPoll(port, reason = "cancelled") {
@@ -12030,9 +12205,7 @@ continuous_sensor_loop()
         if (poll.intervals.length > 100) poll.intervals.shift();
       }
       poll.lastSampleMonotonicAt = monotonicAt;
-      const freshnessLimitMs = monotonicAt < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0)
-        ? 300
-        : 500;
+      const freshnessLimitMs = this._sensorPollStabilityFreshnessLimit(poll, monotonicAt);
       const previousValidFrameAt = poll.lastValidFrameAt;
       const hadFreshGap = Number.isFinite(previousValidFrameAt) &&
         monotonicAt - previousValidFrameAt > freshnessLimitMs;
@@ -12120,7 +12293,10 @@ continuous_sensor_loop()
         state: poll.state,
         staleAgeMs: 0,
         currentPollIntervalMs: poll.currentPollIntervalMs,
-        active: monotonicAt < poll.activeUntil,
+        active: monotonicAt < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0),
+        scratchDemandActive: monotonicAt < (poll.activeUntil || 0),
+        displayDemandActive: monotonicAt < (poll.displayDemandUntil || 0),
+        demandSource: this._sensorPollDemandSource(poll, monotonicAt),
         communicationState: poll.communicationState,
         quality: reading.quality || "valid",
         lastError: poll.lastError,
@@ -12140,11 +12316,9 @@ continuous_sensor_loop()
         .reduce((soonest, poll) => Math.min(soonest, poll.nextDueAt), Infinity);
       for (const poll of Object.values(this._sensorPollStates)) {
         if (!Number.isFinite(poll.stableSince)) continue;
-        const freshnessLimitMs = this._monotonicNow() < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0)
-          ? 300
-          : 500;
+        const freshnessLimitMs = this._sensorPollStabilityFreshnessLimit(poll, now);
         if (!Number.isFinite(poll.lastValidFrameAt) ||
-            this._monotonicNow() - poll.lastValidFrameAt > freshnessLimitMs) {
+            now - poll.lastValidFrameAt > freshnessLimitMs) {
           poll.stableSince = null;
         }
       }
@@ -12160,9 +12334,7 @@ continuous_sensor_loop()
       const now = this._monotonicNow();
       for (const poll of Object.values(this._sensorPollStates)) {
         if (!Number.isFinite(poll.stableSince)) continue;
-        const freshnessLimitMs = now < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0)
-          ? 300
-          : 500;
+        const freshnessLimitMs = this._sensorPollStabilityFreshnessLimit(poll, now);
         if (!Number.isFinite(poll.lastValidFrameAt) || now - poll.lastValidFrameAt > freshnessLimitMs) {
           poll.stableSince = null;
         }
@@ -12178,8 +12350,12 @@ continuous_sensor_loop()
           this._inputFormats[poll.port]?.mode === poll.mode &&
           this._inputFormats[poll.port]?.status === "acknowledged");
       const stalePolls = duePolls.filter((poll) => {
-        const active = now < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0);
-        const staleLimit = active ? 100 : 200;
+        const demandSource = this._sensorPollDemandSource(poll, now);
+        const staleLimit = demandSource === "scratch"
+          ? LWP3_SENSOR_SCRATCH_POLL_STALE_MS
+          : demandSource === "display"
+            ? LWP3_SENSOR_DISPLAY_POLL_STALE_MS
+            : LWP3_SENSOR_IDLE_POLL_STALE_MS;
         const age = Number.isFinite(poll.lastSampleMonotonicAt)
           ? now - poll.lastSampleMonotonicAt
           : Infinity;
@@ -12212,10 +12388,13 @@ continuous_sensor_loop()
       if (poll.pending || this._devices[poll.port]?.attachmentId !== poll.attachmentId ||
           this._portModes[poll.port] !== poll.mode) return Promise.resolve();
       const now = this._monotonicNow();
+      const requestPriority = Number.isFinite(priority)
+        ? priority
+        : this._sensorPollPriority(poll, now);
       const portId = poll.port === "A" ? 0 : 1;
       const pending = this._createSensorReadRequest(poll.port, {
         mode: poll.mode,
-        priority: Number.isFinite(priority) ? priority : now < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0) ? 30 : 10,
+        priority: requestPriority,
         expiresInMs: 250,
       });
       Object.assign(pending, {
@@ -12233,8 +12412,7 @@ continuous_sensor_loop()
       return this._send(
         [5, 0, LWP3.PORT_INFORMATION_REQUEST, portId, 0],
         {
-          priority: Number.isFinite(priority) ? priority :
-            now < Math.max(poll.activeUntil || 0, poll.displayDemandUntil || 0) ? 30 : 10,
+          priority: requestPriority,
           coalesceKey: `lwp3-value-read-${poll.port}`,
           expiresInMs: 250,
           sensorRequest: pending,
@@ -12748,7 +12926,7 @@ continuous_sensor_loop()
           rawRange.min <= 0 && rawRange.max >= 10 &&
           Number.isFinite(siRange?.min) && Number.isFinite(siRange?.max) &&
           siRange.min <= 0 && siRange.max >= 10 &&
-          typeof metadata.symbol === "string" && metadata.mapping?.status === "received" &&
+          metadata.symbol === "IDX" && metadata.mapping?.status === "received" &&
           metadata.mapping.supportsNull === true
         : mode === 1
           ? metadata?.name === "REFLT" && format?.status === "verified" &&
@@ -12887,7 +13065,12 @@ continuous_sensor_loop()
       const poll = this._sensorPollStates[normalized];
       if (poll?.attachmentId === device.attachmentId) {
         poll.displayDemandUntil = demand ? now + 1500 : 0;
-        if (demand) poll.nextDueAt = Math.min(poll.nextDueAt, now + 100);
+        poll.displayDemand = demand ? {
+          type: demand.type,
+          measurement: demand.measurement,
+          requestedAt: Date.now(),
+        } : null;
+        if (demand) poll.nextDueAt = Math.min(poll.nextDueAt, now + LWP3_SENSOR_DISPLAY_TARGET_MS);
       }
       if (device.type === "color" && device.colorModes?.attachmentId === device.attachmentId) {
         const state = device.colorModes;
@@ -13245,7 +13428,7 @@ continuous_sensor_loop()
       if (cachedValue !== null && typeof cachedValue !== "undefined") return Promise.resolve(cachedValue);
       let resolveResponse;
       let rejectResponse;
-      const request = {mode, informationType, attachmentId, status: "pending"};
+      const request = {mode, informationType, attachmentId, requestedAt: Date.now(), status: "pending"};
       request.responsePromise = new Promise((resolve, reject) => {
         resolveResponse = resolve;
         rejectResponse = reject;
@@ -13595,6 +13778,7 @@ continuous_sensor_loop()
       )
         return;
       if (request.timeout) clearTimeout(request.timeout);
+      request.receivedAt = Date.now();
       const state = this._motorPositionModes[port];
       const device = this._devices[port];
       const metadata =
@@ -14978,6 +15162,7 @@ continuous_sensor_loop()
         const format = metadata?.format;
         if (metadata?.name !== "COLOR" || format?.status !== "verified" ||
             format.dataSets !== 1 || format.dataType !== 0 || format.decimals !== 0 ||
+            metadata.symbol !== "IDX" ||
             metadata.mapping?.status !== "received" || metadata.mapping.supportsNull !== true ||
             !Number.isFinite(metadata.rawRange?.min) || !Number.isFinite(metadata.rawRange?.max)) return;
         const rawColor = new DataView(message.buffer, message.byteOffset + 4, 1).getInt8(0);
@@ -15101,7 +15286,7 @@ continuous_sensor_loop()
         if (!Number.isFinite(forceNewtons) || force < metadata.rawRange?.min ||
             force > metadata.rawRange?.max || forceNewtons < metadata.siRange?.min ||
             forceNewtons > metadata.siRange?.max) return;
-        next = { ...next, type: "force", force, forcePercent: force, forceNewtons, forceUnit: "%", pressed: forceNewtons > 0 };
+        next = { ...next, type: "force", force, forcePercent: force, forceNewtons, forceUnit: "N", pressed: forceNewtons > 0 };
         if (Boolean(previous.pressed) !== Boolean(next.pressed)) {
           this._sensorEdges.add(
             `force:${port}:${next.pressed ? "pressed" : "released"}`
@@ -24001,10 +24186,9 @@ continuous_sensor_loop()
       const sensorPort = port || portData?.port;
       const poll = essential?._sensorPollStates?.[sensorPort];
       const now = essential?._monotonicNow?.() ?? Date.now();
-      const displayActive = Boolean(poll && now < (poll.displayDemandUntil || 0));
       const active = this._peripheral.isSensorDemandActive?.(sensorPort) ||
         Boolean(poll && now < (poll.activeUntil || 0));
-      return age >= 0 && age <= (displayActive ? 300 : active ? LWP3_SENSOR_ACTIVE_FRESH_MS : 500);
+      return age >= 0 && age <= (active ? LWP3_SENSOR_ACTIVE_FRESH_MS : LWP3_SENSOR_IDLE_STALE_MS);
     }
     _forceSensorValue(portData, port) {
       if (

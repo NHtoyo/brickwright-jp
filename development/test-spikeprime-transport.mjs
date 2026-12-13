@@ -26,6 +26,17 @@ const source = fs.readFileSync(
   path.join(here, "../static/extensions/CrispStrobe/legospike_turbowarp_transpile.js"),
   "utf8"
 );
+const freshnessContext = vm.createContext({});
+const freshnessSource = fs.readFileSync(
+  path.join(here, "../src/lib/spike-sensor-freshness.js"),
+  "utf8"
+).replace(/^export const /gm, "const ");
+vm.runInContext(
+  `${freshnessSource}\nglobalThis.getSpikeSensorFreshness = getSpikeSensorFreshness;\n` +
+    "globalThis.isSpikeSensorSampleUsable = isSpikeSensorSampleUsable;",
+  freshnessContext
+);
+const {getSpikeSensorFreshness, isSpikeSensorSampleUsable} = freshnessContext;
 
 class FakeClock {
   constructor() {
@@ -727,26 +738,28 @@ function emitEssentialModeMetadata(state, portId, mode, {
   state.device.emitLWP3([8, 0, 0x44, portId, mode, 5, mappingInput, mappingOutput]);
 }
 
-function emitEssentialColorModeMetadata(state, portId, mode) {
+function emitEssentialColorModeMetadata(state, portId, mode, overrides = {}) {
+  let metadata;
   if (mode === 0) {
-    emitEssentialModeMetadata(state, portId, mode, {
+    metadata = {
       name: "COLOR", dataSets: 1, dataType: 0, decimals: 0, symbol: "IDX",
       min: 0, max: 10, rawMin: 0, rawMax: 10, pctMin: 0, pctMax: 10,
       mappingInput: 0x80,
-    });
+    };
   } else if (mode === 1) {
-    emitEssentialModeMetadata(state, portId, mode, {
+    metadata = {
       name: "REFLT", dataSets: 1, dataType: 0, decimals: 0, symbol: "%",
       min: 0, max: 100, rawMin: 0, rawMax: 100, pctMin: 0, pctMax: 100,
       mappingInput: 0,
-    });
+    };
   } else if (mode === 5) {
-    emitEssentialModeMetadata(state, portId, mode, {
+    metadata = {
       name: "RGB I", dataSets: 4, dataType: 1, decimals: 0, symbol: "RAW",
       min: 0, max: 1024, rawMin: 0, rawMax: 1024, pctMin: 0, pctMax: 1024,
       mappingInput: 0,
-    });
+    };
   }
+  if (metadata) emitEssentialModeMetadata(state, portId, mode, {...metadata, ...overrides});
 }
 
 function emitEssentialForceModeMetadata(state, portId) {
@@ -792,6 +805,18 @@ const test = (name, fn) => tests.push({ name, fn });
 
 test("the bundled SPIKE source contains no blocking alert calls", () => {
   assert.doesNotMatch(source, /\balert\s*\(/, "SPIKE source is modal");
+});
+
+test("sensor freshness uses separate Scratch and UI-only limits", () => {
+  assert.equal(getSpikeSensorFreshness(849, 1000, "scratch"), "delayed",
+    "the UI can show a grace state while Scratch's reporter enforces its own 150 ms limit");
+  assert.equal(getSpikeSensorFreshness(850, 1000, "display"), "healthy",
+    "UI readings have their own cadence");
+  assert.equal(getSpikeSensorFreshness(500, 1000, "display"), "delayed",
+    "a single bounded read recovery does not flicker the UI value");
+  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(500, 1000, "display")), true);
+  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(-1, 1000, "display")), false,
+    "a sustained communication outage hides the sample after the bounded retry window");
 });
 
 test("transfer message builders match byte vectors from the LEGO upstream serializer", () => {
@@ -1601,6 +1626,8 @@ test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness"
   assert.equal(ext.isDistanceCompared({PORT: "B", UNIT: "%", DISTANCE: 40, RELATION: "far"}), true);
   assert.equal(ext.getForce({PORT: "C", UNIT: "%"}), 50);
   assert.equal(ext.getForce({PORT: "C", UNIT: "N"}), 5);
+  assert.equal(ext._peripheral.portValues.C.forceNewtons, 5);
+  assert.equal(ext._peripheral.portValues.C.forceUnit, "N");
   assert.equal(ext.isForceSensorPressed({PORT: "C", STATE: "pressed"}), true);
   assert.equal(ext.isForceSensorPressed({PORT: "C", STATE: "released"}), false);
   assert.equal(ext.getMotorPower({PORT: "D"}), 50);
@@ -6077,7 +6104,9 @@ test("Essential sensor feeds update color, distance, and force reporters and hat
   await tick();
   assert.equal(ext._peripheral.portValues.A.force, 90);
   assert.equal(ext.getForce({ PORT: "A" }), 90);
+  assert.equal(ext.getForce({ PORT: "A", UNIT: "N" }), 9);
   assert.equal(ext._peripheral.portValues.A.forceNewtons, 9);
+  assert.equal(ext._peripheral.portValues.A.forceUnit, "N");
   assert.equal(ext._peripheral.portValues.A.pressed, true);
   assert.equal(ext.whenForceSensor({ PORT: "A", STATE: "hard pressed" }), true);
   assert.equal(ext.whenForceSensor({ PORT: "A", STATE: "pressed" }), true);
@@ -6105,6 +6134,19 @@ test("Essential display measurement demand uses the scheduler without raising Sc
   assert.equal(poll.activeUntil, 0, "display demand does not claim Scratch's high-priority lease");
   assert.ok(poll.displayDemandUntil > ext._peripheral._essential._monotonicNow());
   assert.equal(ext._peripheral._essential._devices.A.colorModes.displayColorMode, "color");
+  assert.equal(ext._peripheral._essential._pollTargetInterval(poll), 75,
+    "UI-only demand targets 75 ms");
+  assert.equal(ext._peripheral._essential._sensorPollPriority(poll), 20,
+    "UI-only reads are below Scratch measurement priority");
+
+  const scratchSampleAt = Date.now() - 200;
+  poll.activeUntil = ext._peripheral._essential._monotonicNow() + 1000;
+  assert.equal(ext._peripheral._essential._pollTargetInterval(poll), 25,
+    "Scratch demand restores its original 25 ms target even with UI open");
+  assert.equal(ext._peripheral._essential._sensorPollPriority(poll), 30);
+  assert.equal(ext._hasFreshModeReading({receivedAt: scratchSampleAt}, scratchSampleAt, "A"), false,
+    "a display lease does not relax Scratch's 150 ms active freshness limit");
+  poll.activeUntil = 0;
 
   await ext._peripheral.setDisplayDemands({});
   assert.equal(ext._peripheral._essential._devices.A.colorModes.displayDemandUntil, 0);
@@ -6404,7 +6446,7 @@ test("Essential polling is demand-aware, fair, bounded, and reports recovery", a
   assert.equal(pollA.currentPollIntervalMs, 200, "idle interval is 200 ms");
   ext.getPosition({PORT: "A"});
   ext.getPosition({PORT: "B"});
-  assert.equal(pollA.currentPollIntervalMs, 75, "an active reporter enters the 75 ms target");
+  assert.equal(pollA.currentPollIntervalMs, 25, "an active reporter restores the 25 ms target");
   const now = essential._monotonicNow();
   for (const poll of [pollA, pollB]) {
     poll.lastSampleMonotonicAt = now - 110;
@@ -6434,7 +6476,7 @@ test("Essential polling is demand-aware, fair, bounded, and reports recovery", a
   essential._sensorPollTimer = null;
   pollA.activeUntil = essential._monotonicNow() + 1000;
   for (const [expectedState, expectedInterval] of [
-    ["NORMAL", 75], ["DEGRADED", 75], ["BACKOFF", 100], ["RECOVERY", 200]
+    ["NORMAL", 50], ["DEGRADED", 50], ["BACKOFF", 100], ["RECOVERY", 200]
   ]) {
     essential._sendSensorPoll(pollA);
     await tick();
@@ -6448,7 +6490,7 @@ test("Essential polling is demand-aware, fair, bounded, and reports recovery", a
     assert.equal(pollA.currentPollIntervalMs, expectedInterval);
     pollA.nextDueAt = essential._monotonicNow();
   }
-  for (const expectedInterval of [100, 75, 75]) {
+  for (const expectedInterval of [100, 50, 25]) {
     pollA.stableSince = essential._monotonicNow() - 5001;
     device.emitLWP3([6, 0, 0x45, 0, 1, 0]);
     await tick();
@@ -6894,7 +6936,37 @@ test("Essential color values reject invalid IDs and share numeric color matching
   assert.equal(ext.whenColor({PORT: "A", COLOR: "none"}), true);
 });
 
-test("Essential color and motor measurements stay available for ten simulated minutes", async () => {
+test("Essential COLOR rejects in-range samples when VALUE FORMAT metadata identifies another mode", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  const portId = 0;
+  device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorModeMetadata(state, portId, 0, {symbol: "%"});
+  emitEssentialColorModeMetadata(state, portId, 1);
+  await tick();
+
+  const essential = ext._peripheral._essential;
+  const colorDevice = essential._devices.A;
+  assert.equal(colorDevice.modeMetadata[0].name, "COLOR");
+  assert.equal(colorDevice.modeMetadata[0].symbol, "%");
+  assert.equal(colorDevice.colorModes.initialSetupStarted, false,
+    "the COLOR mode is not subscribed when its symbol does not match IDX");
+  assert.equal(device.writes.some(message =>
+    message[2] === 0x41 && message[3] === portId && message[4] === 0
+  ), false);
+
+  // Even an in-range byte (7 is a valid official color ID) must not be
+  // attributed to COLOR when the reported mode metadata contradicts it.
+  colorDevice.colorModes.activeMode = 0;
+  device.emitLWP3([5, 0, 0x45, portId, 7]);
+  await tick();
+  assert.equal(essential._portValues.A.color ?? null, null);
+  assert.equal(Number.isFinite(essential._portValues.A.colorReceivedAt), false);
+});
+
+test("Essential UI-only polling stays visible for ten minutes and expires after a real outage", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {clock, context, device, ext} = state;
@@ -6923,41 +6995,166 @@ test("Essential color and motor measurements stay available for ten simulated mi
     B: {type: "motor", measurement: "angle"},
   };
   await ext._peripheral.setDisplayDemands(displayDemands);
+  const essential = ext._peripheral._essential;
   const startedAt = clock._now;
-  let colorMisses = 0;
-  let angleMisses = 0;
-  let colorChanges = 0;
-  let previousColor = null;
-  let previousAngle = null;
-  const sampleCount = 3000; // 200 ms cadence for ten simulated minutes.
+  const readCounts = {0: 0, 1: 0};
+  const readTimes = {0: [], 1: []};
+  let responderEnabled = true;
+  const write = device.rx.writeValueWithoutResponse.bind(device.rx);
+  device.rx.writeValueWithoutResponse = async packet => {
+    await write(packet);
+    const message = Array.from(packet);
+    if (message[2] !== 0x21 || message[4] !== 0) return;
+    const portId = message[3];
+    if (!(portId in readCounts)) return;
+    const attempt = ++readCounts[portId];
+    readTimes[portId].push(clock._now);
+    if (!responderEnabled || attempt % 137 === 0) return;
+    const delay = attempt % 53 === 0 ? 100 : attempt % 17 === 0 ? 32 : 5;
+    const elapsed = clock._now - startedAt;
+    clock.setTimeout(() => {
+      if (!responderEnabled) return;
+      if (portId === 0 && essential._portModes.A === 0) {
+        // The sensor holds a stable value for five minutes, then detects red.
+        const color = elapsed < 300_000 ? 8 : 9;
+        device.emitLWP3([5, 0, 0x45, 0, color]);
+      } else if (portId === 1 && essential._portModes.B === 3) {
+        // Simulate motion, a stopped interval, and a later stable position.
+        const degrees = elapsed < 120_000
+          ? Math.floor(elapsed / 1000) % 360
+          : elapsed < 240_000
+            ? 120
+            : elapsed < 300_000
+              ? 120 - Math.floor((elapsed - 240_000) / 1000)
+              : -45;
+        device.emitLWP3([6, 0, 0x45, 1, degrees & 0xff, (degrees >> 8) & 0xff]);
+      }
+    }, delay);
+  };
 
-  for (let sample = 0; sample < sampleCount; sample++) {
-    clock.advance(200);
-    if (sample % 5 === 0) await ext._peripheral.setDisplayDemands(displayDemands);
-    const color = sample < sampleCount / 2 ? 8 : 9;
-    const signedAngle = ((sample * 7) % 360);
-    const apos = signedAngle > 179 ? signedAngle - 360 : signedAngle;
-    device.emitLWP3([
-      8, 0, 0x45, 0, color, 1,
-      apos & 0xff, (apos >> 8) & 0xff,
-    ]);
-    const reportedColor = ext.getColor({PORT: "A"});
-    const reportedAngle = ext.getPosition({PORT: "B"});
-    if (reportedColor === "") colorMisses++;
-    if (reportedAngle === "") angleMisses++;
-    if (reportedColor !== previousColor && previousColor !== null) colorChanges++;
-    previousColor = reportedColor;
-    previousAngle = reportedAngle;
-    if (sample % 25 === 0) await tick();
+  ext.getColor = () => { throw new Error("the Scratch color reporter must not be called"); };
+  ext.getPosition = () => { throw new Error("the Scratch position reporter must not be called"); };
+  let colorVisibleFrames = 0;
+  let angleVisibleFrames = 0;
+  let colorMissingFrames = 0;
+  let angleMissingFrames = 0;
+  let firstColorMissing = null;
+  let firstAngleMissing = null;
+  let observedColorChange = false;
+  let lastColor = null;
+  let lastAngle = null;
+  let lastColorSampleAt = null;
+  const colorSampleTimes = [];
+  const frameMs = 16;
+  const frameCount = 600_000 / frameMs;
+
+  for (let frame = 0; frame < frameCount; frame++) {
+    clock.advance(frameMs);
+    await tick();
+    if (frame % 44 === 0) await ext._peripheral.setDisplayDemands(displayDemands);
+
+    const colorReading = essential.portValues.A;
+    const angleReading = essential.portValues.B;
+    if (Number.isFinite(colorReading?.colorReceivedAt)) {
+      if (colorReading.colorReceivedAt !== lastColorSampleAt) {
+        colorSampleTimes.push(clock._now);
+        lastColorSampleAt = colorReading.colorReceivedAt;
+      }
+      const visible = isSpikeSensorSampleUsable(getSpikeSensorFreshness(
+        colorReading.colorReceivedAt, wallOffset + clock._now, "display"
+      ));
+      if (visible) colorVisibleFrames++;
+      else {
+        colorMissingFrames++;
+        firstColorMissing ||= {
+          frame, age: wallOffset + clock._now - colorReading.colorReceivedAt,
+          poll: Object.fromEntries(["state", "pollsSent", "samplesReceived", "noSampleCount", "nextDueAt", "currentPollIntervalMs", "communicationState", "displayDemandUntil", "lastSampleMonotonicAt"]
+            .map(key => [key, essential._sensorPollStates.A[key]])),
+          reads: readCounts[0],
+          recentReadTimes: readTimes[0].slice(-6),
+          recentSampleTimes: colorSampleTimes.slice(-6),
+          colorMode: essential._devices.A.colorModes?.activeMode,
+          mode: essential._portModes.A,
+        };
+      }
+      if (lastColor !== null && colorReading.color !== lastColor) observedColorChange = true;
+      lastColor = colorReading.color;
+    }
+    if (Number.isFinite(angleReading?.absolutePositionReceivedAt)) {
+      const visible = isSpikeSensorSampleUsable(getSpikeSensorFreshness(
+        angleReading.absolutePositionReceivedAt, wallOffset + clock._now, "display"
+      ));
+      if (visible) angleVisibleFrames++;
+      else {
+        angleMissingFrames++;
+        firstAngleMissing ||= {frame, age: wallOffset + clock._now - angleReading.absolutePositionReceivedAt};
+      }
+      lastAngle = angleReading.absolutePosition;
+    }
   }
-  await tick();
 
-  assert.equal(clock._now - startedAt, 600_000);
-  assert.equal(colorMisses, 0, "no fresh COLOR sample disappears");
-  assert.equal(angleMisses, 0, "no fresh APOS sample disappears");
-  assert.ok(colorChanges >= 1, "the reported color follows a real color change");
-  assert.equal(ext.getColor({PORT: "A"}), previousColor);
-  assert.equal(ext.getPosition({PORT: "B"}), previousAngle);
+  await tick();
+  assert.equal(clock._now - startedAt, 600_000, "the virtual run covers ten minutes");
+  assert.ok(readCounts[0] > 4000 && readCounts[1] > 4000,
+    "the fake hub answered over 4,000 actual 0x21 value-read requests per port");
+  assert.ok(colorVisibleFrames > 0 && angleVisibleFrames > 0,
+    "both UI-only measurements were visible during the run");
+  assert.equal(colorMissingFrames, 0,
+    `normal display updates, bounded delays, and isolated read failures never hid a received color; first=${JSON.stringify(firstColorMissing)}`);
+  assert.equal(angleMissingFrames, 0,
+    `normal display updates, bounded delays, and isolated read failures never hid a received angle; first=${JSON.stringify(firstAngleMissing)}`);
+  assert.equal(observedColorChange, true, "the UI-only color value follows the sensor change");
+  assert.equal(lastAngle, -45, "the UI-only angle follows the final stopped position");
+  assert.equal(essential._sensorPollStates.A.activeUntil, 0,
+    "no Scratch measurement reporter was used during the run");
+  assert.equal(essential._sensorPollStates.B.activeUntil, 0,
+    "the UI-only motor demand did not become a Scratch demand");
+
+  const diagnostics = JSON.parse(ext.getCommunicationDiagnostics());
+  assert.equal(diagnostics.sensorScheduler.scratchTargetIntervalMs, 25);
+  assert.equal(diagnostics.sensorScheduler.displayTargetIntervalMs, 75);
+  assert.equal(diagnostics.sensorScheduler.idleTargetIntervalMs, 200);
+  assert.equal(diagnostics.portModeDiagnostics.A.displayDemand.reason, "visible");
+  const colorModeFormatRequest = diagnostics.portModeDiagnostics.A.modeRequests["0:128"];
+  assert.ok(Number.isFinite(colorModeFormatRequest.requestedAt));
+  assert.ok(Number.isFinite(colorModeFormatRequest.receivedAt),
+    "diagnostics retain when the VALUE FORMAT response arrived");
+  for (const port of ["A", "B"]) {
+    const effectiveHz = diagnostics.sensorScheduler.ports[port].effectiveHz;
+    assert.ok(effectiveHz >= 5 && effectiveHz <= 10,
+      `UI-only ${port} measurement stays within 5–10 Hz (actual ${effectiveHz})`);
+  }
+  assert.ok(diagnostics.recentProtocolFrames.some(frame => frame.messageType === 0x21 && frame.direction === "tx"));
+  assert.ok(diagnostics.recentProtocolFrames.some(frame => frame.messageType === 0x45 && frame.direction === "rx"));
+  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x22 && frame.direction === "tx"));
+  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x44 && frame.direction === "rx"));
+  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x41 && frame.direction === "tx"));
+  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x47 && frame.direction === "rx"));
+  assert.ok(diagnostics.sensorScheduler.ports.A.pollTimeouts > 0,
+    "diagnostics count read timeouts caused by deliberately dropped replies");
+  console.log(`10-minute UI-only polling: ${JSON.stringify({
+    simulatedMs: clock._now - startedAt,
+    actualReadRequests: readCounts,
+    effectiveHz: Object.fromEntries(["A", "B"].map(port => [
+      port, diagnostics.sensorScheduler.ports[port].effectiveHz,
+    ])),
+    displayFrames: {
+      color: {visible: colorVisibleFrames, missing: colorMissingFrames},
+      motorAngle: {visible: angleVisibleFrames, missing: angleMissingFrames},
+    },
+    injectedReadTimeouts: diagnostics.sensorScheduler.ports.A.pollTimeouts +
+      diagnostics.sensorScheduler.ports.B.pollTimeouts,
+  })}`);
+
+  responderEnabled = false;
+  clock.advance(1300);
+  await tick();
+  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(
+    essential.portValues.A.colorReceivedAt, wallOffset + clock._now, "display"
+  )), false, "a real sustained outage eventually hides the old value");
+  const outageDiagnostics = JSON.parse(ext.getCommunicationDiagnostics());
+  assert.equal(outageDiagnostics.portModeDiagnostics.A.displayDemand.reason, "measurement-stale",
+    "the bundled diagnostics explain why the value was hidden");
 });
 
 test("Essential RAW color remains pending until the requested mode-5 metadata is complete", async () => {
