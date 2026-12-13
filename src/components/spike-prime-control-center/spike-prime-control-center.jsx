@@ -1430,13 +1430,14 @@ class SpikePrimeControlCenter extends React.Component {
         const selectedMode = this.getDisplayPreference(snapshot, port, reading, type);
         const sample = this.getDisplaySample(port, type, selectedMode, reading, motor, snapshot);
         const hasColorId = Boolean(sample && Object.prototype.hasOwnProperty.call(sample, 'colorId'));
-        const value = hasColorId ?
-            `${this.getColorName(sample.colorId)} (${sample.colorId})` : sample && sample.value;
+        const value = hasColorId ? String(sample.colorId) : sample && sample.value;
+        const accessibleValue = hasColorId ?
+            `${this.getColorName(sample.colorId)} (${sample.colorId})` : value;
         const iconType = type === 'motor' || type === 'force' || type === 'distance' ||
             type === 'color' || type === 'matrix3' || type === 'matrix5' ? type : 'device';
         return (
             <button
-                aria-label={[`${port}: ${deviceLabel}`, value].filter(Boolean).join(', ')}
+                aria-label={[`${port}: ${deviceLabel}`, accessibleValue].filter(Boolean).join(', ')}
                 className={styles.livePort}
                 key={port}
                 onClick={this.handleTogglePanel}

@@ -207,6 +207,13 @@ describe('SPIKE control center with the actual extension source and Scratch VM',
                 attachmentId: 1
             };
             hub._portModes.A = 3;
+            // Port Value 0x45 carries no mode identifier. Mirror the ACKed
+            // APOS input-format state established by the real 0x47 response.
+            hub._inputFormats.A = {
+                mode: 3,
+                status: 'acknowledged',
+                notificationEnabled: true
+            };
             hub._portValues.A = {
                 connected: true,
                 type: 'motor',

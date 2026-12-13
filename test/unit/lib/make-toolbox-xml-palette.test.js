@@ -67,7 +67,8 @@ describe('makeToolboxXML palette mode', () => {
         expect(xml).toContain('spikeprime_displayText');
         expect(xml).toContain('spikeprime_getRawColor255');
         expect(xml).not.toContain('spikeprime_getColorRGB');
-        expect(xml).toContain('SPIKE · Movement');
+        expect(xml).toContain('name="Movement"');
+        expect(xml).not.toContain('SPIKE ·');
         expect(xml).toContain(scratchMotionXML);
         expect(xml).toContain('colour="#4c97ff" secondaryColour="#4c97ff"');
 
@@ -186,7 +187,7 @@ describe('makeToolboxXML palette mode', () => {
         const scratch = makeToolboxXML(
             false, true, 'target', categories, '', '', '', colors, 'scratch', null, japaneseCategories
         );
-        expect(both).toContain('name="SPIKE · 移動"');
+        expect(both).toContain('name="移動"');
         expect(scratch).toContain('name="Scratch motion"');
         expect(scratch).not.toContain('SPIKE ·');
     });

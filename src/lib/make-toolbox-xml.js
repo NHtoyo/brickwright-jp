@@ -43,7 +43,6 @@ export const filterSpikeCategoryXML = (categoryXML, supportedOpcodes) => {
 };
 
 const categoryLabelsDefault = {
-    spikePrefix: 'SPIKE',
     motor: 'Motors',
     movement: 'Movement',
     light: 'Light',
@@ -125,7 +124,6 @@ const reorganizeToolboxCategories = ({
     if (!showSpike) return scratchCategories;
 
     const localizedLabels = {...categoryLabelsDefault, ...categoryLabels};
-    const spikePrefix = localizedLabels.spikePrefix || 'SPIKE';
     const spikeCategories = {
         motor: {id: 'bw-spike-prime-motor', name: localizedLabels.motor},
         movement: {id: 'bw-spike-prime-movement', name: localizedLabels.movement},
@@ -151,7 +149,7 @@ const reorganizeToolboxCategories = ({
         const info = spikeCategories[category];
         const categoryElement = renderCategory(document, {
             ...info,
-            name: `${spikePrefix} · ${info.name}`,
+            name: info.name,
             category,
             blocks
         });
