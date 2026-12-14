@@ -878,6 +878,43 @@ describe('SPIKE Prime control center', () => {
         component.unmount();
     });
 
+    test.each([
+        [-1, -1, 'No color detected'],
+        [0, 0, 'Black'],
+        [9, 9, 'Red'],
+        [3, 3, 'Blue'],
+        [5, 6, 'Green'],
+        [7, 7, 'Yellow'],
+        [10, 10, 'White']
+    ])('Essential COLOR raw %s → UI/Scratch color %s (%s)', (raw, color, label) => {
+        const receivedAt = Date.now();
+        snapshot = {
+            ...snapshot,
+            connected: true,
+            protocol: 'lwp3-essential',
+            detectedHubModel: 'essential',
+            effectiveHubModel: 'essential',
+            availablePorts: ['A', 'B'],
+            portDevices: {A: {connected: true, type: 'color', deviceType: 0x3d}},
+            portSensors: {A: {
+                connected: true,
+                type: 'color',
+                color,
+                colorRawValue: raw,
+                colorStatus: 'valid',
+                colorReceivedAt: receivedAt,
+                receivedAt
+            }}
+        };
+        api.getState.mockImplementation(() => snapshot);
+        const component = mount(<SpikePrimeControlCenter intl={{locale: 'en'}} vm={vm} />);
+        const port = component.find('[aria-label^="A:"]');
+        expect(port).toHaveLength(1);
+        expect(port.prop('aria-label')).toContain(`${label} (${color})`);
+        if (color >= 0) expect(port.text()).toContain(String(color));
+        component.unmount();
+    });
+
     test.each(['A', 'B', 'C', 'D', 'E', 'F'])('Prime port %s renders when observed and disappears on hub disconnect', port => {
         const receivedAt = Date.now();
         snapshot = {

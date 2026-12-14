@@ -739,16 +739,17 @@ function emitEssentialModeMetadata(state, portId, mode, {
 }
 
 function emitEssentialColorModeMetadata(state, portId, mode, overrides = {}) {
+  emitEssentialColorPortInformation(state, portId);
   let metadata;
   if (mode === 0) {
     metadata = {
       name: "COLOR", dataSets: 1, dataType: 0, decimals: 0, symbol: "IDX",
       min: 0, max: 10, rawMin: 0, rawMax: 10, pctMin: 0, pctMax: 10,
-      mappingInput: 0x80,
+      mappingInput: 0xe4,
     };
   } else if (mode === 1) {
     metadata = {
-      name: "REFLT", dataSets: 1, dataType: 0, decimals: 0, symbol: "%",
+      name: "REFLT", dataSets: 1, dataType: 0, decimals: 0, symbol: "PCT",
       min: 0, max: 100, rawMin: 0, rawMax: 100, pctMin: 0, pctMax: 100,
       mappingInput: 0,
     };
@@ -760,6 +761,15 @@ function emitEssentialColorModeMetadata(state, portId, mode, overrides = {}) {
     };
   }
   if (metadata) emitEssentialModeMetadata(state, portId, mode, {...metadata, ...overrides});
+}
+
+function emitEssentialColorPortInformation(state, portId) {
+  const port = portId === 0 ? "A" : "B";
+  const request = state.ext._peripheral._essential._portInfoRequests[port]?.[1];
+  if (!request || request.status !== "pending") return;
+  // SPIKE Essential color sensor (type 0x3d): eight input modes (0..7),
+  // no output modes. Capability 0x02 denotes input support.
+  state.device.emitLWP3([11, 0, 0x43, portId, 0x01, 0x02, 8, 0xff, 0x00, 0x00, 0x00]);
 }
 
 function emitEssentialForceModeMetadata(state, portId) {
@@ -6066,7 +6076,7 @@ test("Essential sensor feeds update color, distance, and force reporters and hat
   ), "color sensor mode setup");
   await acknowledgeEssentialColorMode(state, 0, 0);
   await acknowledgeEssentialDistance(state, 1);
-  device.emitLWP3([5, 0, 0x45, 0, 8]);
+  device.emitLWP3([5, 0, 0x45, 0, 0]);
   device.emitLWP3([5, 0, 0x45, 0, 9]);
   device.emitLWP3([6, 0, 0x45, 1, 0xd2, 0x04]);
   await tick();
@@ -6880,9 +6890,9 @@ test("Essential RGB I mode decodes exact RAW values and normalizes getRawColor25
   ).length > colorValueWrites.length, "COLOR mode restored after dual demand");
   await acknowledgeEssentialColorMode(state, portId, 0);
   await tick();
-  device.emitLWP3([5, 0, 0x45, portId, 8]);
+  device.emitLWP3([5, 0, 0x45, portId, 0]);
   await tick();
-  assert.equal(essential._portValues.A.color, 8);
+  assert.equal(essential._portValues.A.color, 0);
   assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), "",
     "fresh COLOR samples do not make the previous RAW value look current");
   assert.equal(essential._sensorEdges.has("color:A:8"), false,
@@ -6934,6 +6944,102 @@ test("Essential color values reject invalid IDs and share numeric color matching
   assert.equal(ext.getColor({PORT: "A"}), -1);
   assert.equal(ext.isColor({PORT: "A", COLOR: "none"}), true);
   assert.equal(ext.whenColor({PORT: "A", COLOR: "none"}), true);
+});
+
+test("Essential COLOR request, metadata, wire IDs, UI values, and Scratch matching stay traceable", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  const portId = 0;
+  device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorModeMetadata(state, portId, 0);
+  emitEssentialColorModeMetadata(state, portId, 1);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === portId && message[4] === 0
+  ), "COLOR input format request");
+  await acknowledgeEssentialColorMode(state, portId, 0);
+
+  const cases = [
+    {raw: 255, expected: -1, label: "none"},
+    {raw: 0, expected: 0, label: "black"},
+    {raw: 9, expected: 9, label: "red"},
+    {raw: 3, expected: 3, label: "blue"},
+    {raw: 5, expected: 6, label: "green"},
+    {raw: 7, expected: 7, label: "yellow"},
+    {raw: 10, expected: 10, label: "white"},
+  ];
+  for (const sample of cases) {
+    device.emitLWP3([5, 0, 0x45, portId, sample.raw]);
+    await tick();
+    assert.equal(ext._peripheral.portValues.A.colorRawValue,
+      sample.raw === 255 ? -1 : sample.raw, `${sample.label} raw COLOR byte`);
+    assert.equal(ext.getColor({PORT: "A"}), sample.expected,
+      `${sample.label} standardized reporter value`);
+    assert.equal(ext.isColor({PORT: "A", COLOR: sample.label}), true,
+      `${sample.label} Scratch color condition`);
+  }
+
+  const diagnostics = JSON.parse(ext.getCommunicationDiagnostics());
+  const portInformation = diagnostics.portModeDiagnostics.A.portInformation;
+  assert.equal(portInformation.status, "received");
+  assert.equal(portInformation.informationType, 1);
+  assert.equal(portInformation.capabilities, 0x02);
+  assert.equal(portInformation.modeCount, 8);
+  assert.equal(portInformation.inputModes, 0xff);
+  assert.equal(portInformation.outputModes, 0);
+  const modeDiagnostics = diagnostics.portModeDiagnostics.A;
+  assert.equal(modeDiagnostics.acknowledgedMode, 0);
+  assert.deepEqual(modeDiagnostics.inputFormat, {
+    mode: 0,
+    delta: 1,
+    notificationEnabled: false,
+    status: "acknowledged",
+    requestedAt: modeDiagnostics.inputFormat.requestedAt,
+    acknowledgedAt: modeDiagnostics.inputFormat.acknowledgedAt,
+    response: modeDiagnostics.inputFormat.response,
+  });
+  assert.equal(modeDiagnostics.modeMetadata[0].name, "COLOR");
+  assert.equal(modeDiagnostics.modeMetadata[0].symbol, "IDX");
+  assert.equal(modeDiagnostics.modeMetadata[0].mapping.input, 0xe4);
+  assert.deepEqual(
+    [modeDiagnostics.modeMetadata[0].format.dataSets,
+      modeDiagnostics.modeMetadata[0].format.dataType,
+      modeDiagnostics.modeMetadata[0].format.decimals],
+    [1, 0, 0]
+  );
+  assert.equal(modeDiagnostics.modeMetadata[1].name, "REFLT");
+  assert.equal(modeDiagnostics.modeMetadata[1].symbol, "PCT");
+  assert.equal(diagnostics.portSensors.A.color, 10,
+    "the value consumed by the live UI snapshot is the standardized white ID");
+  assert.equal(diagnostics.portSensors.A.colorRawValue, 10,
+    "the source LWP3 value remains available beside the UI value");
+  assert.deepEqual(
+    new Set(diagnostics.colorSensorProtocolFrames.map(frame => `${frame.direction}:${frame.messageType}`)),
+    new Set(["tx:33", "rx:67", "tx:34", "rx:68", "tx:65", "rx:71", "rx:69"]),
+    "diagnostics retain Port Information, Mode Information, setup/ack, and sample frames"
+  );
+  const requestFrame = diagnostics.colorSensorProtocolFrames.find(frame =>
+    frame.direction === "tx" && frame.messageType === 0x21
+  );
+  assert.equal(requestFrame.frameHex, "0500210001",
+    "0x21 explicitly requests color sensor mode information");
+  const setupFrame = diagnostics.colorSensorProtocolFrames.find(frame =>
+    frame.direction === "tx" && frame.messageType === 0x41 && frame.frameHex[8] === "0"
+  );
+  assert.equal(setupFrame.frameHex, "0a004100000100000000",
+    "0x41 configures COLOR mode 0 with unit delta and polling, not notifications");
+  const setupAck = diagnostics.colorSensorProtocolFrames.find(frame =>
+    frame.direction === "rx" && frame.messageType === 0x47 && frame.frameHex[8] === "0"
+  );
+  assert.equal(setupAck.frameHex, "0a004700000100000000",
+    "0x47 acknowledges the requested COLOR mode and delta");
+  const valueFrames = diagnostics.colorSensorProtocolFrames.filter(frame =>
+    frame.direction === "rx" && frame.messageType === 0x45
+  );
+  assert.equal(valueFrames.length, cases.length);
+  assert.equal(valueFrames[0].frameHex, "05004500ff",
+    "no-color raw byte is not rewritten in the wire trace");
 });
 
 test("Essential COLOR rejects in-range samples when VALUE FORMAT metadata identifies another mode", async () => {
@@ -7016,7 +7122,7 @@ test("Essential UI-only polling stays visible for ten minutes and expires after 
       if (!responderEnabled) return;
       if (portId === 0 && essential._portModes.A === 0) {
         // The sensor holds a stable value for five minutes, then detects red.
-        const color = elapsed < 300_000 ? 8 : 9;
+        const color = elapsed < 300_000 ? 255 : 9;
         device.emitLWP3([5, 0, 0x45, 0, color]);
       } else if (portId === 1 && essential._portModes.B === 3) {
         // Simulate motion, a stopped interval, and a later stable position.
@@ -7164,6 +7270,7 @@ test("Essential RAW color remains pending until the requested mode-5 metadata is
   const portId = 0;
   device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
   await tick();
+  emitEssentialColorPortInformation(state, portId);
   ext.getRawColor255({PORT: "A", CHANNEL: "red"});
   clock.advance(200);
   await waitUntil(() => device.writes.some(message =>

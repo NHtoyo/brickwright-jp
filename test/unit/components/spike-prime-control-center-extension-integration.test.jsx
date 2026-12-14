@@ -256,6 +256,72 @@ describe('SPIKE control center with the actual extension source and Scratch VM',
     );
 
     test(
+        'carries Essential COLOR wire values through the real parser, Scratch blocks, and live UI',
+        async () => {
+            const vm = new VM();
+            const extension = loadRealSpikeExtension(vm);
+            const router = vm.runtime.peripheralExtensions.spikeprime;
+            const api = router.getControlCenterAPI();
+            api.setHubModel('essential');
+            router._activeProtocol = 'essential';
+            router._resolvedMode = 'web-ble';
+            const hub = router._essential;
+            hub._link = {
+                isConnected: () => true,
+                _device: {name: 'Fake SPIKE Essential'}
+            };
+            hub._detectedHubModel = 'essential';
+            hub._devices.A = {
+                type: 'color',
+                deviceType: 0x3d,
+                deviceName: 'Color Sensor',
+                attachmentId: 1,
+                modeMetadata: {
+                    0: {
+                        name: 'COLOR',
+                        symbol: 'IDX',
+                        rawRange: {min: 0, max: 10},
+                        mapping: {status: 'received', supportsNull: true},
+                        format: {status: 'verified', dataSets: 1, dataType: 0, decimals: 0}
+                    }
+                },
+                colorModes: {attachmentId: 1, activeMode: 0, switchState: 'ready'}
+            };
+            hub._portModes.A = 0;
+            hub._inputFormats.A = {mode: 0, status: 'acknowledged', notificationEnabled: false};
+            hub._portValues.A = {connected: true, type: 'color', deviceType: 0x3d};
+
+            const component = mount(
+                <SpikePrimeControlCenter intl={{locale: 'en'}} vm={vm} />
+            );
+            const samples = [
+                {wire: 0xff, raw: -1, color: -1, name: 'No color detected'},
+                {wire: 0, raw: 0, color: 0, name: 'Black'},
+                {wire: 9, raw: 9, color: 9, name: 'Red'},
+                {wire: 3, raw: 3, color: 3, name: 'Blue'},
+                {wire: 5, raw: 5, color: 6, name: 'Green'},
+                {wire: 7, raw: 7, color: 7, name: 'Yellow'},
+                {wire: 10, raw: 10, color: 10, name: 'White'}
+            ];
+            for (const sample of samples) {
+                await act(async () => {
+                    hub._handleMessage(Uint8Array.from([5, 0, 0x45, 0, sample.wire]));
+                    component.instance().refresh();
+                });
+                component.update();
+                expect(extension.getColor({PORT: 'A'})).toBe(sample.color);
+                expect(extension.isColor({PORT: 'A', COLOR: sample.name === 'No color detected'
+                    ? 'none'
+                    : sample.name})).toBe(true);
+                expect(api.getState().portSensors.A.colorRawValue).toBe(sample.raw);
+                expect(component.find('[aria-label^="A:"]').prop('aria-label'))
+                    .toContain(`${sample.name} (${sample.color})`);
+            }
+            component.unmount();
+        }
+    );
+
+    test(
         'keeps connected device identity but hides an expired measurement',
         async () => {
             const vm = new VM();

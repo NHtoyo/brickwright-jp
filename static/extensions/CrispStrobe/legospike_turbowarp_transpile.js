@@ -66,6 +66,26 @@
     }
     return null;
   };
+  // The Essential Color Sensor's LWP3 COLOR mode uses the original LEGO
+  // color indices (green is 5). The SPIKE block API uses its current color
+  // enum (green is 6). Preserve the wire value separately and translate only
+  // the documented LWP3 values into the block/UI enum.
+  const LWP3_ESSENTIAL_COLOR_TO_SPIKE_ID = Object.freeze({
+    "-1": -1,
+    0: 0,
+    1: 1,
+    3: 3,
+    4: 4,
+    5: 6,
+    7: 7,
+    9: 9,
+    10: 10,
+  });
+  const normalizeEssentialLwp3ColorId = (value) =>
+    Number.isInteger(value) && Object.prototype.hasOwnProperty.call(
+      LWP3_ESSENTIAL_COLOR_TO_SPIKE_ID,
+      String(value)
+    ) ? LWP3_ESSENTIAL_COLOR_TO_SPIKE_ID[String(value)] : null;
 
   // ============================================================================
   // YES/NO QUESTIONS
@@ -2126,6 +2146,7 @@
     [0x81, "PortOutputCommand"],
   ]);
   const LWP3_DIAGNOSTIC_FRAME_LIMIT = 64;
+  const LWP3_COLOR_SENSOR_FRAME_LIMIT = 512;
   const LWP3_POSITION_CACHE_MAX_AGE_MS = 120;
   const LWP3_SENSOR_ACTIVE_FRESH_MS = 150;
   const LWP3_SENSOR_IDLE_STALE_MS = 500;
@@ -10959,6 +10980,7 @@ continuous_sensor_loop()
       this._sensorEdges = new Set();
       this._recentProtocolFrames = [];
       this._sensorModeProtocolFrames = [];
+      this._colorSensorProtocolFrames = [];
       this._lastCommunicationError = null;
       this._lastUnsupportedOperation = null;
       this._lastDeviceError = null;
@@ -11148,6 +11170,28 @@ continuous_sensor_loop()
           );
         }
       }
+      const port = Number.isInteger(portId) && portId >= 0 && portId <= 5
+        ? SpikePorts[portId]
+        : null;
+      const colorDevice = port && this._devices[port]?.type === "color";
+      const isColorSensorFrame = colorDevice && [
+        LWP3.PORT_INFORMATION_REQUEST,
+        LWP3.PORT_INFORMATION,
+        LWP3.PORT_MODE_INFORMATION_REQUEST,
+        LWP3.PORT_MODE_INFORMATION,
+        LWP3.PORT_VALUE,
+        LWP3.PORT_INPUT_FORMAT_SETUP_SINGLE,
+        LWP3.PORT_INPUT_FORMAT,
+      ].includes(type);
+      if (isColorSensorFrame) {
+        this._colorSensorProtocolFrames.push(record);
+        if (this._colorSensorProtocolFrames.length > LWP3_COLOR_SENSOR_FRAME_LIMIT) {
+          this._colorSensorProtocolFrames.splice(
+            0,
+            this._colorSensorProtocolFrames.length - LWP3_COLOR_SENSOR_FRAME_LIMIT
+          );
+        }
+      }
       return record;
     }
 
@@ -11278,6 +11322,13 @@ continuous_sensor_loop()
             deviceType: device.deviceType,
             deviceKind: device.type,
             attachmentId: device.attachmentId,
+            portInformation: device.portInformation ? {...device.portInformation} : null,
+            portInformationRequest: this._portInfoRequests[port]?.[1] ? {
+              status: this._portInfoRequests[port][1].status,
+              requestedAt: this._portInfoRequests[port][1].requestedAt || null,
+              receivedAt: this._portInfoRequests[port][1].receivedAt || null,
+              error: this._portInfoRequests[port][1].error || null,
+            } : null,
             acknowledgedMode: Number.isInteger(this._portModes[port]) ? this._portModes[port] : null,
             inputFormat: inputFormat ? {
               mode: inputFormat.mode,
@@ -11396,6 +11447,10 @@ continuous_sensor_loop()
           error: frame.error ? { ...frame.error } : undefined,
         })),
         sensorModeProtocolFrames: this._sensorModeProtocolFrames.map((frame) => ({
+          ...frame,
+          error: frame.error ? { ...frame.error } : undefined,
+        })),
+        colorSensorProtocolFrames: this._colorSensorProtocolFrames.map((frame) => ({
           ...frame,
           error: frame.error ? { ...frame.error } : undefined,
         })),
@@ -11969,6 +12024,10 @@ continuous_sensor_loop()
 
     _clearPortAttachmentTimers(port) {
       this._cancelQueuedSensorReads(port, "device detached or replaced");
+      for (const request of Object.values(this._portInfoRequests[port] || {})) {
+        if (request?.timeout) clearTimeout(request.timeout);
+      }
+      delete this._portInfoRequests[port];
       this._motorOutputActive[port] = false;
       const outputWaiter = this._outputFeedbackWaiters[port];
       if (outputWaiter) {
@@ -12887,6 +12946,7 @@ continuous_sensor_loop()
         rawColorStatus: "metadata-pending",
         colorModeMetadata: device.modeMetadata,
       };
+      this._requestColorPortInformation(port, device);
       // COLOR and REFLT are needed for normal block and display use. RGB I is
       // queried only when a raw-channel consumer requests it, avoiding eighteen
       // metadata writes on every attachment.
@@ -12898,6 +12958,55 @@ continuous_sensor_loop()
       }
     }
 
+    _requestColorPortInformation(port, device) {
+      if (device?.type !== "color" ||
+          this._devices[port]?.attachmentId !== device.attachmentId) return;
+      const request = {
+        informationType: 1,
+        attachmentId: device.attachmentId,
+        requestedAt: Date.now(),
+        status: "pending",
+      };
+      this._portInfoRequests[port] = {1: request};
+      request.timeout = setTimeout(() => {
+        if (this._devices[port]?.attachmentId !== request.attachmentId ||
+            request.status !== "pending") return;
+        request.status = "timeout";
+        request.receivedAt = null;
+        device.portInformation = {
+          status: "timeout",
+          requestedAt: request.requestedAt,
+          receivedAt: null,
+        };
+        this._portValues[port] = {
+          ...this._portValues[port],
+          portInformation: device.portInformation,
+        };
+        for (const mode of [0, 1]) this._maybeStartColorSensorMode(port, device, mode);
+      }, 900);
+      this._send([
+        5, 0, LWP3.PORT_INFORMATION_REQUEST, port === "A" ? 0 : 1, 0x01,
+      ]).catch(error => {
+        if (this._devices[port]?.attachmentId !== request.attachmentId ||
+            request.status !== "pending") return;
+        clearTimeout(request.timeout);
+        request.status = "write-failed";
+        request.error = error?.message || String(error);
+        device.portInformation = {
+          status: "write-failed",
+          requestedAt: request.requestedAt,
+          receivedAt: null,
+          error: request.error,
+        };
+        this._portValues[port] = {
+          ...this._portValues[port],
+          portInformation: device.portInformation,
+        };
+        for (const mode of [0, 1]) this._maybeStartColorSensorMode(port, device, mode);
+        this._recordCommunicationError(error);
+      });
+    }
+
     _maybeStartColorSensorMode(port, device, mode) {
       if (device?.type !== "color" || ![0, 1, 5].includes(mode) ||
           device.attachmentId !== this._devices[port]?.attachmentId) return;
@@ -12906,6 +13015,21 @@ continuous_sensor_loop()
       const requests = informationTypes.map(type => this._modeInfoRequests[port]?.[`${mode}:${type}`]);
       const metadataComplete = requests.every(request => request &&
         request.attachmentId === device.attachmentId && request.status !== "pending");
+      const portInfoRequest = this._portInfoRequests[port]?.[1];
+      if (portInfoRequest?.status === "pending") return;
+      const portInformation = device.portInformation;
+      if (portInformation?.status === "received" &&
+          (portInformation.inputModes & (1 << mode)) === 0) {
+        this._portValues[port] = {
+          ...this._portValues[port],
+          colorModeStatus: `mode-${mode}-not-input-capable`,
+          colorModeMetadata: {
+            ...(this._portValues[port]?.colorModeMetadata || {}),
+            [mode]: metadata || null,
+          },
+        };
+        return;
+      }
       if (!metadataComplete) {
         this._portValues[port] = {
           ...this._portValues[port],
@@ -12934,7 +13058,7 @@ continuous_sensor_loop()
             format.decimals === 0 && Number.isFinite(rawRange?.min) &&
             Number.isFinite(rawRange?.max) && rawRange.min <= 0 && rawRange.max >= 100 &&
             Number.isFinite(siRange?.min) && Number.isFinite(siRange?.max) &&
-            siRange.min <= 0 && siRange.max >= 100 && metadata.symbol === "%"
+            siRange.min <= 0 && siRange.max >= 100 && metadata.symbol === "PCT"
           : metadata?.name === "RGB I" && metadata?.symbol === "RAW" &&
             format?.status === "verified" && format.dataSets === 4 &&
             format.dataType === 1 && format.decimals === 0 &&
@@ -13264,7 +13388,7 @@ continuous_sensor_loop()
               ? metadata?.name === "REFLT" && format?.status === "verified" &&
                 format.dataSets === 1 && format.dataType === 0 &&
                 Number.isFinite(siRange?.min) && Number.isFinite(siRange?.max) &&
-                siRange.min <= 0 && siRange.max >= 100 && metadata.symbol === "%"
+                siRange.min <= 0 && siRange.max >= 100 && metadata.symbol === "PCT"
               : metadata?.name === "RGB I" && format?.status === "verified" &&
                 format.dataSets === 4 && format.dataType === 1 && format.decimals === 0 &&
                 metadata.symbol === "RAW" && Number.isFinite(rawRange?.min) &&
@@ -13676,23 +13800,65 @@ continuous_sensor_loop()
       const port = message[3] === 0 ? "A" : message[3] === 1 ? "B" : null;
       if (!port || !this._devices[port]) return;
       const informationType = message[4];
+      const device = this._devices[port];
       const request = this._portInfoRequests[port]?.[informationType];
       if (
         !request ||
         request.status !== "pending" ||
-        request.attachmentId !== this._devices[port].attachmentId
+        request.attachmentId !== device.attachmentId
       )
         return;
       if (informationType === 1) {
         if (message.length !== 11) {
+          if (request.timeout) clearTimeout(request.timeout);
           request.status = "malformed-response";
+          request.receivedAt = Date.now();
+          if (device.type === "color") {
+            device.portInformation = {
+              status: request.status,
+              requestedAt: request.requestedAt || null,
+              receivedAt: request.receivedAt,
+              rawLength: message.length,
+            };
+            this._portValues[port] = {
+              ...this._portValues[port],
+              portInformation: {...device.portInformation},
+            };
+            for (const mode of [0, 1, 5]) {
+              this._maybeStartColorSensorMode(port, device, mode);
+            }
+          }
           this._recordCommunicationError(
-            `LWP3 mode info response length ${message.length} on port ${port}`
+            `LWP3 port mode information response length ${message.length} on port ${port}`
           );
           return;
         }
+        if (device.type === "color") {
+          if (request.timeout) clearTimeout(request.timeout);
+          request.status = "received";
+          request.receivedAt = Date.now();
+          const portInformation = {
+            status: "received",
+            requestedAt: request.requestedAt || null,
+            receivedAt: request.receivedAt,
+            informationType,
+            capabilities: message[5],
+            modeCount: message[6],
+            inputModes: message[7] | (message[8] << 8),
+            outputModes: message[9] | (message[10] << 8),
+          };
+          device.portInformation = portInformation;
+          this._portValues[port] = {
+            ...this._portValues[port],
+            portInformation: {...portInformation},
+          };
+          for (const mode of [0, 1, 5]) {
+            this._maybeStartColorSensorMode(port, device, mode);
+          }
+          return;
+        }
         const state = this._motorPositionModes[port];
-        if (!state || state.attachmentId !== this._devices[port].attachmentId)
+        if (!state || state.attachmentId !== device.attachmentId)
           return;
         clearTimeout(state.timeout);
         state.timeout = null;
@@ -15166,7 +15332,7 @@ continuous_sensor_loop()
             metadata.mapping?.status !== "received" || metadata.mapping.supportsNull !== true ||
             !Number.isFinite(metadata.rawRange?.min) || !Number.isFinite(metadata.rawRange?.max)) return;
         const rawColor = new DataView(message.buffer, message.byteOffset + 4, 1).getInt8(0);
-        const color = normalizeSpikeColorId(rawColor);
+        const color = normalizeEssentialLwp3ColorId(rawColor);
         if (color === null ||
             ((rawColor < metadata.rawRange.min || rawColor > metadata.rawRange.max) && rawColor !== -1)) {
           // Preserve the invalid byte for diagnosis, without refreshing the
@@ -15214,7 +15380,7 @@ continuous_sensor_loop()
         const format = metadata?.format;
         if (state && state.activeMode !== 1) return;
         if (metadata?.name !== "REFLT" || format?.status !== "verified" ||
-            format.dataSets !== 1 || format.dataType !== 0 || metadata.symbol !== "%" ||
+            format.dataSets !== 1 || format.dataType !== 0 || metadata.symbol !== "PCT" ||
             !Number.isFinite(metadata.siRange?.min) || !Number.isFinite(metadata.siRange?.max)) return;
         const rawValue = new DataView(message.buffer, message.byteOffset + 4, 1).getInt8(0);
         const reflectedPercent = rawValue * Math.pow(10, -format.decimals);
