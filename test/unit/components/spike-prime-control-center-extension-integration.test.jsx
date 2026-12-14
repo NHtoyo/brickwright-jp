@@ -223,7 +223,12 @@ describe('SPIKE control center with the actual extension source and Scratch VM',
                 absolutePositionAvailable: false,
                 relativePosition: 1506,
                 degreesCounted: 1506,
-                receivedAt: null
+                receivedAt: Date.now(),
+                relativePositionReceivedAt: Date.now(),
+                sampleSource: 'lwp3-spontaneous-notification',
+                connectionGeneration: hub._connectionGeneration,
+                attachmentId: 1,
+                measurementModeGenerations: {relativePosition: 0}
             };
             hub._motorPositionModes.A = {
                 attachmentId: 1,

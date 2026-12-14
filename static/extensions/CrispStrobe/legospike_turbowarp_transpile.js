@@ -2342,7 +2342,7 @@ except ImportError:
         os = None
 
 CONTROLLER_PROTOCOL = "brickwright-spike-controller"
-CONTROLLER_VERSION = 4
+CONTROLLER_VERSION = 5
 MAX_QUEUE = 32
 MAX_VELOCITY = 1110
 HEARTBEAT_TIMEOUT_MS = 3000
@@ -2367,6 +2367,21 @@ _reflection_ports = set()
 _reflection_sequence = 0
 _reflection_last_values = {}
 _reflection_last_errors = {}
+_reflection_port_sequences = {}
+_reflection_configuration_generation = 0
+_reflection_boot_id = time.ticks_ms()
+_reflection_api_call_count = 0
+_reflection_valid_result_count = 0
+_reflection_invalid_result_count = 0
+_reflection_read_error_count = 0
+_reflection_sample_send_attempt_count = 0
+_reflection_sample_send_success_count = 0
+_reflection_frame_send_attempt_count = 0
+_reflection_frame_send_success_count = 0
+_reflection_send_error_count = 0
+_reflection_last_api_duration_ms = None
+_reflection_last_cycle_duration_ms = None
+_reflection_last_send_duration_ms = None
 _reflection_last_heartbeat = None
 _active = False
 _emergency_stopped = False
@@ -2519,6 +2534,12 @@ async def _dispatch(command):
     global _active, _last_heartbeat, _text_job
     global _pair_configured, _pair_active, _active_motor_ports
     global _reflection_last_values, _reflection_last_errors
+    global _reflection_port_sequences, _reflection_configuration_generation
+    global _reflection_api_call_count, _reflection_valid_result_count
+    global _reflection_invalid_result_count, _reflection_read_error_count
+    global _reflection_sample_send_attempt_count, _reflection_sample_send_success_count
+    global _reflection_frame_send_attempt_count, _reflection_frame_send_success_count
+    global _reflection_send_error_count
     request_id = command.get("i")
     name = command.get("c")
     try:
@@ -2891,10 +2912,24 @@ async def _dispatch(command):
                 raise ValueError("reflection port list must contain at most six ports")
             if any(port_name not in PORTS for port_name in ports):
                 raise ValueError("reflection port list contains an unknown port")
+            configuration_generation = command.get("g")
+            if isinstance(configuration_generation, bool) or not isinstance(configuration_generation, int) or configuration_generation < 0:
+                raise ValueError("reflection configuration generation must be a nonnegative integer")
             _reflection_ports.clear()
             _reflection_ports.update(ports)
+            _reflection_configuration_generation = configuration_generation
             _reflection_last_values = {}
             _reflection_last_errors = {}
+            _reflection_port_sequences = {}
+            _reflection_api_call_count = 0
+            _reflection_valid_result_count = 0
+            _reflection_invalid_result_count = 0
+            _reflection_read_error_count = 0
+            _reflection_sample_send_attempt_count = 0
+            _reflection_sample_send_success_count = 0
+            _reflection_frame_send_attempt_count = 0
+            _reflection_frame_send_success_count = 0
+            _reflection_send_error_count = 0
             _success(request_id, {"state": "configured"})
         else:
             raise ValueError("unsupported command")
@@ -3036,6 +3071,13 @@ async def _sensor_worker():
 
 async def _reflection_worker():
     global _reflection_sequence, _reflection_last_heartbeat
+    global _reflection_api_call_count, _reflection_valid_result_count
+    global _reflection_invalid_result_count, _reflection_read_error_count
+    global _reflection_sample_send_attempt_count, _reflection_sample_send_success_count
+    global _reflection_frame_send_attempt_count, _reflection_frame_send_success_count
+    global _reflection_send_error_count
+    global _reflection_last_api_duration_ms, _reflection_last_cycle_duration_ms
+    global _reflection_last_send_duration_ms
     port_order = ("A", "B", "C", "D", "E", "F")
     while True:
         ports = tuple(name for name in port_order if name in _reflection_ports)
@@ -3045,6 +3087,9 @@ async def _reflection_worker():
         for port_name in tuple(_reflection_last_errors):
             if port_name not in ports:
                 _reflection_last_errors.pop(port_name, None)
+        for port_name in tuple(_reflection_port_sequences):
+            if port_name not in ports:
+                _reflection_port_sequences.pop(port_name, None)
         if color_sensor is None or not ports:
             await runloop.sleep_ms(50)
             continue
@@ -3054,13 +3099,19 @@ async def _reflection_worker():
         for port_name in ports:
             port_index = port_order.index(port_name)
             try:
+                call_started = time.ticks_ms()
+                _reflection_api_call_count += 1
                 value = color_sensor.reflection(PORTS[port_name])
+                _reflection_last_api_duration_ms = _ticks_diff(time.ticks_ms(), call_started)
                 if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
                     previous_error = _reflection_last_errors.pop(port_name, None)
-                    if _reflection_last_values.get(port_name) != value or previous_error is not None:
-                        samples.append([port_index, value, time.ticks_ms()])
+                    _reflection_valid_result_count += 1
+                    sample_sequence = (_reflection_port_sequences.get(port_name, 0) + 1) & 0x7fffffff
+                    _reflection_port_sequences[port_name] = sample_sequence
+                    samples.append([port_index, value, time.ticks_ms(), sample_sequence])
                     _reflection_last_values[port_name] = value
                 else:
+                    _reflection_invalid_result_count += 1
                     reason = "invalid-value"
                     had_value = port_name in _reflection_last_values
                     _reflection_last_values.pop(port_name, None)
@@ -3068,6 +3119,8 @@ async def _reflection_worker():
                         errors.append([port_index, reason])
                     _reflection_last_errors[port_name] = reason
             except Exception as error:
+                _reflection_read_error_count += 1
+                _reflection_last_api_duration_ms = _ticks_diff(time.ticks_ms(), call_started) if "call_started" in locals() else None
                 reason = type(error).__name__
                 had_value = port_name in _reflection_last_values
                 _reflection_last_values.pop(port_name, None)
@@ -3080,11 +3133,40 @@ async def _reflection_worker():
             _ticks_diff(now, _reflection_last_heartbeat) >= 500
         )
         if samples or errors or heartbeat_due:
-            _reflection_sequence += 1
-            _send({"e": "reflection", "q": _reflection_sequence,
-                   "h": now, "v": samples, "x": errors})
-            _reflection_last_heartbeat = now
-        elapsed = _ticks_diff(time.ticks_ms(), cycle_started)
+            _reflection_sequence = (_reflection_sequence + 1) & 0x7fffffff
+            _reflection_sample_send_attempt_count += len(samples)
+            _reflection_frame_send_attempt_count += 1
+            send_started = time.ticks_ms()
+            try:
+                _send({"e": "reflection", "b": _reflection_boot_id,
+                       "g": _reflection_configuration_generation,
+                       "q": _reflection_sequence, "h": now,
+                       "v": samples, "x": errors,
+                       "m": {"apiCalls": _reflection_api_call_count,
+                             "validResults": _reflection_valid_result_count,
+                             "internalUpdates": None,
+                             "invalidResults": _reflection_invalid_result_count,
+                             "readErrors": _reflection_read_error_count,
+                             "sampleSendAttempts": _reflection_sample_send_attempt_count,
+                             # This snapshot is sent before this frame's send
+                             # completes. Count only sends already completed;
+                             # the next frame will report this one if accepted.
+                             "sampleSendSuccesses": _reflection_sample_send_success_count,
+                             "frameSendAttempts": _reflection_frame_send_attempt_count,
+                             "frameSendSuccesses": _reflection_frame_send_success_count,
+                             "sendErrors": _reflection_send_error_count,
+                             "lastApiDurationMs": _reflection_last_api_duration_ms,
+                             "cycleDurationMs": _reflection_last_cycle_duration_ms,
+                             "sendDurationMs": _reflection_last_send_duration_ms}})
+                _reflection_sample_send_success_count += len(samples)
+                _reflection_frame_send_success_count += 1
+                _reflection_last_heartbeat = now
+            except Exception:
+                _reflection_send_error_count += 1
+            finally:
+                _reflection_last_send_duration_ms = _ticks_diff(time.ticks_ms(), send_started)
+        _reflection_last_cycle_duration_ms = _ticks_diff(time.ticks_ms(), cycle_started)
+        elapsed = _reflection_last_cycle_duration_ms
         remaining = 10 - elapsed
         await runloop.sleep_ms(remaining if remaining > 0 else 1)
 
@@ -4974,6 +5056,7 @@ continuous_sensor_loop()
       this._pendingNotificationRequest = null;
       this._connectionSession = 0;
       this._notificationRequestSequence = 0;
+      this._reflectionConfigurationGeneration = 0;
       this._notificationRecoveryTimer = null;
       this._notificationRecoveryRequest = null;
       this._notificationRecoveryAttempts = 0;
@@ -5233,6 +5316,16 @@ continuous_sensor_loop()
           sampleCount: 0,
           errorCount: 0,
           ignoredCount: 0,
+          frameGapCount: 0,
+          duplicateFrameCount: 0,
+          outOfOrderFrameCount: 0,
+          duplicateSampleCount: 0,
+          outOfOrderSampleCount: 0,
+          sampleGapCount: 0,
+          workerRestartCount: 0,
+          workerBootId: null,
+          configurationGeneration: null,
+          controllerMetrics: null,
           lastReceivedAt: null,
           lastWorkerHeartbeatAt: null,
           lastSequence: null,
@@ -5589,6 +5682,9 @@ continuous_sensor_loop()
         },
         reflectionTelemetry: {
           ...this._diagnostics.reflectionTelemetry,
+          controllerMetrics: this._diagnostics.reflectionTelemetry.controllerMetrics
+            ? {...this._diagnostics.reflectionTelemetry.controllerMetrics}
+            : null,
           ports: Object.fromEntries(
             Object.entries(this._diagnostics.reflectionTelemetry.ports || {})
               .map(([port, reading]) => [port, {...reading}])
@@ -7468,6 +7564,7 @@ continuous_sensor_loop()
         offset: "g",
         limit: "u",
         ports: "z",
+        generation: "g",
       };
       const code = commandCodes[commandName];
       if (!code)
@@ -7506,7 +7603,7 @@ continuous_sensor_loop()
             }
             continue;
           }
-          if (![2, 3, 4].includes(controllerVersion) || !MOTOR_ANGLE_PATHS.has(value)) {
+          if (![2, 3, 4, 5].includes(controllerVersion) || !MOTOR_ANGLE_PATHS.has(value)) {
             throw this._unsupportedError(`unsupported motor path ${value}`);
           }
         }
@@ -7559,7 +7656,8 @@ continuous_sensor_loop()
     _handleControllerReflectionSamples(message) {
       const telemetry = this._diagnostics.reflectionTelemetry;
       const receivedAt = Date.now();
-      if (!Number.isInteger(message?.q) ||
+      const sequenceModulus = 0x80000000;
+      if (!Number.isInteger(message?.q) || message.q < 0 || message.q >= sequenceModulus ||
           !Number.isInteger(message?.h) ||
           !Array.isArray(message.v) ||
           !Array.isArray(message.x)) {
@@ -7571,12 +7669,80 @@ continuous_sensor_loop()
         };
         return;
       }
+      const workerBootId = Number.isInteger(message.b) && message.b >= 0
+        ? message.b
+        : null;
+      const workerRestarted = workerBootId !== null &&
+        telemetry.workerBootId !== null &&
+        telemetry.workerBootId !== workerBootId;
+      if (workerRestarted) {
+        telemetry.workerRestartCount++;
+        telemetry.lastSequence = null;
+        telemetry.lastHubTick = null;
+        telemetry.ports = {};
+        for (const port of SpikePorts) {
+          const current = this._portValues[port];
+          if (!current || !Object.prototype.hasOwnProperty.call(current, "reflection")) continue;
+          const next = {...current};
+          delete next.reflection;
+          delete next.reflectionPercent;
+          delete next.reflectionReceivedAt;
+          delete next.reflectionHubSequence;
+          delete next.reflectionSampleSequence;
+          this._portValues[port] = next;
+        }
+        this._reflectionPortsConfigured = null;
+      }
+      if (workerBootId !== null) telemetry.workerBootId = workerBootId;
+
+      const previousSequence = telemetry.lastSequence;
+      if (Number.isInteger(previousSequence)) {
+        const distance = (message.q - previousSequence + sequenceModulus) % sequenceModulus;
+        if (distance === 0) {
+          telemetry.duplicateFrameCount++;
+          return;
+        }
+        if (distance > sequenceModulus / 2) {
+          telemetry.outOfOrderFrameCount++;
+          return;
+        }
+        if (distance > 1) telemetry.frameGapCount += distance - 1;
+      }
       telemetry.sessionId = this._connectionSession;
       telemetry.lastSequence = message.q;
       telemetry.lastWorkerHeartbeatAt = receivedAt;
+      const legacyMessage = workerBootId === null && message.g === undefined;
+      const configurationMatches = legacyMessage ||
+        (Number.isInteger(message.g) &&
+          message.g === this._reflectionConfigurationGeneration);
+      telemetry.configurationGeneration = Number.isInteger(message.g)
+        ? message.g
+        : telemetry.configurationGeneration;
+      if (message.m && typeof message.m === "object" && !Array.isArray(message.m)) {
+        const metricFields = [
+          "apiCalls", "validResults", "internalUpdates", "invalidResults",
+          "readErrors", "sampleSendAttempts", "sampleSendSuccesses",
+          "frameSendAttempts", "frameSendSuccesses", "sendErrors",
+          "lastApiDurationMs", "cycleDurationMs", "sendDurationMs",
+        ];
+        telemetry.controllerMetrics = Object.fromEntries(metricFields
+          .filter((key) => message.m[key] === null || Number.isFinite(message.m[key]))
+          .map((key) => [key, message.m[key]]));
+      }
       if (message.v.length === 0 && message.x.length === 0) {
         telemetry.status = "worker-active";
         telemetry.lastHubTick = message.h;
+      }
+      if (!configurationMatches) {
+        telemetry.status = "configuration-mismatch";
+        telemetry.ignoredCount += message.v.length + message.x.length;
+        if (this._controllerReady && this.isConnected()) {
+          this._syncReflectionPorts().catch((error) => this._recordCommunicationError(error));
+        }
+        return;
+      }
+      if (workerRestarted && this._controllerReady && this.isConnected()) {
+        this._syncReflectionPorts().catch((error) => this._recordCommunicationError(error));
       }
       const observations = this._portObservations;
       const resolvePort = (entry) => {
@@ -7601,9 +7767,12 @@ continuous_sensor_loop()
       for (const sample of message.v) {
         const resolved = resolvePort(sample);
         if (!resolved) continue;
-        const [, value, hubTick] = sample;
-        if (sample.length !== 3 || !Number.isInteger(value) || value < 0 || value > 100 ||
-            !Number.isInteger(hubTick)) {
+        const [, value, hubTick, sampleSequence] = sample;
+        if ((sample.length !== 3 && sample.length !== 4) ||
+            !Number.isInteger(value) || value < 0 || value > 100 ||
+            !Number.isInteger(hubTick) ||
+            (sample.length === 4 && (!Number.isInteger(sampleSequence) ||
+              sampleSequence < 0 || sampleSequence >= sequenceModulus))) {
           telemetry.errorCount++;
           telemetry.lastError = {
             receivedAt,
@@ -7617,7 +7786,29 @@ continuous_sensor_loop()
           lastReceivedAt: null,
           lastIntervalMs: null,
           maxIntervalMs: 0,
+          lastSampleSequence: null,
+          sampleGapCount: 0,
+          duplicateSampleCount: 0,
+          outOfOrderSampleCount: 0,
         };
+        if (sample.length === 4 && Number.isInteger(previousPortTelemetry.lastSampleSequence)) {
+          const sampleDistance = (sampleSequence - previousPortTelemetry.lastSampleSequence + sequenceModulus) % sequenceModulus;
+          if (sampleDistance === 0) {
+            telemetry.duplicateSampleCount++;
+            previousPortTelemetry.duplicateSampleCount++;
+            continue;
+          }
+          if (sampleDistance > sequenceModulus / 2) {
+            telemetry.outOfOrderSampleCount++;
+            previousPortTelemetry.outOfOrderSampleCount++;
+            continue;
+          }
+          if (sampleDistance > 1) {
+            const missing = sampleDistance - 1;
+            telemetry.sampleGapCount += missing;
+            previousPortTelemetry.sampleGapCount += missing;
+          }
+        }
         const interval = Number.isFinite(previousPortTelemetry.lastReceivedAt)
           ? Math.max(0, receivedAt - previousPortTelemetry.lastReceivedAt)
           : null;
@@ -7633,6 +7824,9 @@ continuous_sensor_loop()
           reflectionSampleSource: "spike3-controller-notification",
           reflectionConnectionSession: this._connectionSession,
           reflectionHubSequence: message.q,
+          reflectionSampleSequence: sample.length === 4 ? sampleSequence : null,
+          reflectionWorkerBootId: workerBootId,
+          reflectionConfigurationGeneration: Number.isInteger(message.g) ? message.g : null,
           reflectionHubTick: hubTick,
         };
         this._portValues[resolved.port] = next;
@@ -7651,6 +7845,10 @@ continuous_sensor_loop()
           maxIntervalMs: Number.isFinite(interval)
             ? Math.max(previousPortTelemetry.maxIntervalMs || 0, interval)
             : previousPortTelemetry.maxIntervalMs || 0,
+          lastSampleSequence: sample.length === 4 ? sampleSequence : previousPortTelemetry.lastSampleSequence,
+          sampleGapCount: previousPortTelemetry.sampleGapCount || 0,
+          duplicateSampleCount: previousPortTelemetry.duplicateSampleCount || 0,
+          outOfOrderSampleCount: previousPortTelemetry.outOfOrderSampleCount || 0,
         };
       }
 
@@ -7964,19 +8162,40 @@ continuous_sensor_loop()
       if (signature === this._reflectionPortsConfigured)
         return Promise.resolve();
       const previousSignature = this._reflectionPortsConfigured;
-      this._reflectionPortsConfigured = signature;
       if (!signature && previousSignature === null) {
         return Promise.resolve();
       }
-      return this._sendControllerCommand("sensor.configure_reflection", { ports }).catch(
+      this._reflectionConfigurationGeneration++;
+      const generation = this._reflectionConfigurationGeneration;
+      this._invalidateReflectionReadings();
+      this._reflectionPortsConfigured = signature;
+      return this._sendControllerCommand("sensor.configure_reflection", { ports, generation }).catch(
         (error) => {
           if (this._reflectionPortsConfigured === signature) {
             this._reflectionPortsConfigured = null;
           }
+          this._diagnostics.reflectionTelemetry.status = "configuration-failed";
           this._recordCommunicationError(error);
           throw error;
         }
       );
+    }
+
+    _invalidateReflectionReadings() {
+      for (const port of SpikePorts) {
+        const current = this._portValues[port];
+        if (!current || !Object.prototype.hasOwnProperty.call(current, "reflection")) continue;
+        const next = {...current};
+        for (const key of [
+          "reflection", "reflectionPercent", "reflectionReceivedAt",
+          "reflectionSessionId", "reflectionDeviceType", "reflectionStatus",
+          "reflectionSampleSource", "reflectionConnectionSession",
+          "reflectionHubSequence", "reflectionSampleSequence",
+          "reflectionWorkerBootId", "reflectionConfigurationGeneration",
+          "reflectionHubTick",
+        ]) delete next[key];
+        this._portValues[port] = next;
+      }
     }
 
     _handleTunnelMessage(data) {
@@ -8106,7 +8325,8 @@ continuous_sensor_loop()
         (response.result === "bw-spike-1" ||
           response.result === "bw-spike-2" ||
           response.result === "bw-spike-3" ||
-          response.result === "bw-spike-4") &&
+          response.result === "bw-spike-4" ||
+          response.result === "bw-spike-5") &&
         pending.commandName === "controller.hello"
           ? {
               protocol: "brickwright-spike-controller",
@@ -8116,7 +8336,7 @@ continuous_sensor_loop()
       if (
         pending.commandName === "controller.hello" &&
         result.protocol === "brickwright-spike-controller" &&
-        [1, 2, 3, 4].includes(result.version)
+        [1, 2, 3, 4, 5].includes(result.version)
       ) {
         this._controllerReady = true;
         this._controllerVersion = `${result.protocol}/${result.version}`;
@@ -8501,7 +8721,7 @@ continuous_sensor_loop()
         .then((result) => {
           if (
             result.protocol !== "brickwright-spike-controller" ||
-            ![1, 2, 3, 4].includes(result.version)
+            ![1, 2, 3, 4, 5].includes(result.version)
           ) {
             throw new Error(
               `Hub controller returned an incompatible version: ${JSON.stringify(result)}`
@@ -11084,6 +11304,9 @@ continuous_sensor_loop()
             reflectionSampleSource: previous.reflectionSampleSource,
             reflectionConnectionSession: previous.reflectionConnectionSession,
             reflectionHubSequence: previous.reflectionHubSequence,
+            reflectionSampleSequence: previous.reflectionSampleSequence,
+            reflectionWorkerBootId: previous.reflectionWorkerBootId,
+            reflectionConfigurationGeneration: previous.reflectionConfigurationGeneration,
             reflectionHubTick: previous.reflectionHubTick,
           }
           : observedValue;
@@ -11906,11 +12129,13 @@ continuous_sensor_loop()
         }
       } catch (error) {
         if (frameRecord) {
-          frameRecord.status = error?.code === "ERR_BLE_WRITE_SUPERSEDED"
-            ? "queued-superseded"
-            : error?.code === "ERR_BLE_WRITE_EXPIRED"
-              ? "queued-expired"
-              : "write-failed";
+          frameRecord.status = error?.code === "ERR_BLE_WRITE_CANCELLED"
+            ? "queued-cancelled"
+            : error?.code === "ERR_BLE_WRITE_SUPERSEDED"
+              ? "queued-superseded"
+              : error?.code === "ERR_BLE_WRITE_EXPIRED"
+                ? "queued-expired"
+                : "write-failed";
           frameRecord.completedAt = Date.now();
           frameRecord.error = {
             name: String(error.name || "Error").slice(0, 80),
@@ -11918,6 +12143,7 @@ continuous_sensor_loop()
           };
         }
         if (![
+          "ERR_BLE_WRITE_CANCELLED",
           "ERR_BLE_WRITE_SUPERSEDED",
           "ERR_BLE_WRITE_EXPIRED",
         ].includes(error?.code)) {
@@ -11939,6 +12165,7 @@ continuous_sensor_loop()
       if (Number.isFinite(options.expiresInMs)) {
         result.expiresAt = Date.now() + options.expiresInMs;
       }
+      if (typeof options.isValid === "function") result.isValid = options.isValid;
       return result;
     }
 
@@ -12217,22 +12444,15 @@ continuous_sensor_loop()
       stream.lastError = null;
       stream.notificationCount += 1;
       stream.state = "NOTIFICATION_STREAM";
-      const sorted = [...stream.intervals].sort((a, b) => a - b);
-      const percentile = (p) => sorted.length
-        ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1)]
-        : null;
-      const average = stream.intervals.length
-        ? stream.intervals.reduce((sum, value) => sum + value, 0) / stream.intervals.length
-        : null;
       const telemetry = {
         acquisition: "spontaneous-notifications",
         periodicReadRequests: 0,
         samplesReceived: stream.samplesReceived,
-        effectiveHz: average > 0 ? 1000 / average : null,
-        averageIntervalMs: average,
-        medianIntervalMs: percentile(0.5),
-        p95IntervalMs: percentile(0.95),
-        maxIntervalMs: sorted.length ? sorted[sorted.length - 1] : null,
+        effectiveHz: null,
+        averageIntervalMs: null,
+        medianIntervalMs: null,
+        p95IntervalMs: null,
+        maxIntervalMs: null,
         latestSampleAgeMs: 0,
         notificationCount: stream.notificationCount,
         state: stream.state,
@@ -12245,6 +12465,30 @@ continuous_sensor_loop()
         monotonicReceivedAt: monotonicAt,
       };
       return telemetry;
+    }
+
+    _invalidatePortMeasurements(port) {
+      const current = this._portValues[port];
+      if (!current) return;
+      const next = {...current, measurementModeGenerations: {}};
+      for (const key of [
+        "position", "absolutePosition", "absolutePositionRaw", "absolutePositionDecimals",
+        "absolutePositionReceivedAt", "relativePosition", "relativePositionReceivedAt",
+        "degreesCounted", "speed", "speedPercent", "speedReceivedAt", "speedDerived",
+        "speedUnit", "speedSource", "power", "powerReceivedAt", "color", "colorRawValue",
+        "colorStatus", "colorReceivedAt", "reflection", "reflectionPercent",
+        "reflectionRawValue", "reflectionUnit", "reflectionReceivedAt", "red", "green",
+        "blue", "intensity", "colorChannelReceivedAt", "colorRawReceivedAt", "ambient",
+        "ambientReceivedAt", "distance", "distanceMM", "distanceReceivedAt", "force",
+        "forcePercent", "forceNewtons", "forceUnit", "forceReceivedAt", "pressed", "pixels",
+        "absolutePositionSequence", "absolutePositionSampleSource",
+        "relativePositionSequence", "relativePositionSampleSource",
+      ]) next[key] = null;
+      next.absolutePositionAvailable = false;
+      next.receivedAt = null;
+      delete next.sampleSource;
+      delete next.modeGeneration;
+      this._portValues[port] = next;
     }
 
     async _prepareMotorPositionMode(port, mode) {
@@ -12601,6 +12845,7 @@ continuous_sensor_loop()
         colorBaselineSet: false,
         combinedSetup: null,
         combinedStatus: "checking-combinations",
+        combinedAttemptedCandidates: [],
       };
       this._portValues[port] = {
         ...this._portValues[port],
@@ -12790,24 +13035,31 @@ continuous_sensor_loop()
         preferredCandidate.modes.every(inputSupportsMode) &&
         preferredCandidate.metadata.some(mode => !state.metadataSettledModes[mode]);
       if (preferredMetadataPending) return;
-      const candidate = candidates.find(item =>
+      const verifiedCandidates = candidates.filter(item =>
         item.metadata.every(mode => state.metadataSettledModes[mode]) &&
         item.modes.every(supportsMode));
       const waitingForCombinedMetadata = candidates.some(item =>
         item.metadata.some(mode => !state.metadataSettledModes[mode]));
+      const candidate = verifiedCandidates.find(item =>
+        !(state.combinedAttemptedCandidates || []).includes(
+          `${item.comboIndex}:${item.modes.join(",")}`
+        ));
       const modes = candidate?.modes || [];
       const comboIndex = candidate?.comboIndex ?? -1;
-      if (!modes.length && waitingForCombinedMetadata) return;
+      if (!candidate && waitingForCombinedMetadata) return;
       state.initialSetupStarted = true;
       if (modes.length) {
         state.combinedStatus = "configuring";
         state.switchState = "configuring-combined-notifications";
         state.combinedModeIndex = comboIndex;
         state.combinedModes = modes;
+        this._sensorModeGenerations[port] = (this._sensorModeGenerations[port] || 0) + 1;
+        this._invalidatePortMeasurements(port);
         state.combinedSetup = {
           stage: "locking",
           comboIndex,
           modes,
+          attemptKey: `${comboIndex}:${modes.join(",")}`,
           entries: modes.flatMap(mode => Array.from(
             {length: device.modeMetadata[mode].format.dataSets},
             (_, dataSet) => (mode << 4) | dataSet
@@ -12824,9 +13076,11 @@ continuous_sensor_loop()
       state.activeModes = [0];
       state.activeMode = 0;
       state.switchState = "configuring-color-notification";
-      state.combinedStatus = Array.isArray(combinations)
-        ? "no-supported-combination"
-        : "combination-information-unavailable";
+      state.combinedStatus = verifiedCandidates.length
+        ? "all-advertised-combinations-failed"
+        : Array.isArray(combinations)
+          ? "no-supported-combination"
+          : "combination-information-unavailable";
       this._setInputMode(port, 0, LWP3.PORT_VALUE_DELTA, {waitForAck: true})
         .then(() => {
           if (this._devices[port]?.attachmentId !== state.attachmentId) return;
@@ -12899,16 +13153,37 @@ continuous_sensor_loop()
         setup.ackWaiter = null;
         setup.singleModeWaiter = null;
       }
-      if (setup?.locked && this._devices[port]?.attachmentId === state.attachmentId) {
-        await this._send([
-          5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED,
-          port === "A" ? 0 : 1, 0x04,
-        ]).catch(() => {});
-        setup.locked = false;
+      let recoveryError = null;
+      if ((setup?.locked || setup?.stage === "unlocking") &&
+          this._devices[port]?.attachmentId === state.attachmentId) {
+        try {
+          await this._send([
+            5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED,
+            port === "A" ? 0 : 1, 0x04,
+          ]);
+          setup.locked = false;
+        } catch (unlockError) {
+          recoveryError = unlockError;
+        }
       }
       if (this._devices[port]?.attachmentId !== state.attachmentId) return;
+      if (recoveryError) {
+        state.combinedStatus = "recovery-failed";
+        state.switchState = "recovery-failed";
+        state.combinedError = recoveryError.message || String(recoveryError);
+        state.combinedSetup = null;
+        this._portModes[port] = null;
+        this._invalidatePortMeasurements(port);
+        this._recordCommunicationError(error);
+        this._recordCommunicationError(recoveryError);
+        return;
+      }
       state.combinedStatus = "combined-setup-failed";
       state.combinedError = error?.message || String(error);
+      state.combinedAttemptedCandidates = [
+        ...(state.combinedAttemptedCandidates || []),
+        ...(setup?.attemptKey ? [setup.attemptKey] : []),
+      ];
       state.combinedSetup = null;
       state.activeModes = [0];
       state.activeMode = 0;
@@ -12923,10 +13198,16 @@ continuous_sensor_loop()
               colorModeStatus: state.switchState,
               combinedColorStatus: state.combinedStatus,
             };
+            state.initialSetupStarted = false;
+            this._maybeConfigureColorNotifications(port, this._devices[port]);
           }
         })
         .catch(restoreError => {
-          state.switchState = "setup-failed";
+          state.switchState = "recovery-failed";
+          state.combinedStatus = "recovery-failed";
+          state.combinedError = restoreError.message || String(restoreError);
+          this._portModes[port] = null;
+          this._invalidatePortMeasurements(port);
           this._recordCommunicationError(restoreError);
         });
       this._recordCommunicationError(error);
@@ -13153,6 +13434,7 @@ continuous_sensor_loop()
         combinedStatus: "checking-device-capabilities",
         combinedAttemptCount: 0,
         combinedRetryBlocked: false,
+        combinedAttemptedCandidates: [],
         timeout: null,
       };
       this._motorPositionModes[port] = state;
@@ -13800,6 +14082,7 @@ continuous_sensor_loop()
         : null;
       if (previousMode !== mode || previousInputFormat?.notificationEnabled !== notificationEnabled) {
         this._sensorModeGenerations[port] = (this._sensorModeGenerations[port] || 0) + 1;
+        this._invalidatePortMeasurements(port);
         const stream = this._notificationStreams[port];
         if (stream && stream.attachmentId === this._devices[port]?.attachmentId) {
           stream.modeGeneration = this._sensorModeGenerations[port];
@@ -14137,19 +14420,22 @@ continuous_sensor_loop()
         {modes: [3, 2], mask: 0x0c, verified: aposVerified && posVerified},
         {modes: [3, 1], mask: 0x0a, verified: aposVerified && speedVerified},
       ];
-      let selected = null;
-      for (const candidate of candidates) {
-        if (!candidate.verified) continue;
+      const advertisedCandidates = candidates.flatMap(candidate => {
+        if (!candidate.verified) return [];
         const comboIndex = state.possibleModeCombinations.findIndex(mask =>
           (mask & candidate.mask) === candidate.mask
         );
-        if (comboIndex >= 0) {
-          selected = {...candidate, comboIndex};
-          break;
-        }
-      }
+        return comboIndex >= 0 ? [{...candidate, comboIndex}] : [];
+      });
+      const selected = advertisedCandidates.find(candidate =>
+        !(state.combinedAttemptedCandidates || []).includes(
+          `${candidate.comboIndex}:${candidate.modes.join(",")}`
+        ));
       if (!selected) {
-        state.combinedStatus = "no-verified-apos-combination";
+        state.combinedRetryBlocked = true;
+        state.combinedStatus = advertisedCandidates.length
+          ? "all-advertised-combinations-failed"
+          : "no-verified-apos-combination";
         state.combinedModes = [];
         state.combinedEntries = [];
         this._updateMotorPositionDiagnostics(port, state);
@@ -14159,12 +14445,15 @@ continuous_sensor_loop()
         stage: "locking",
         comboIndex: selected.comboIndex,
         modes: selected.modes,
+        attemptKey: `${selected.comboIndex}:${selected.modes.join(",")}`,
         entries: selected.modes.map(mode => mode << 4),
         locked: false,
         ackWaiter: null,
         awaitingMode: null,
         singleModeWaiter: null,
       };
+      this._sensorModeGenerations[port] = (this._sensorModeGenerations[port] || 0) + 1;
+      this._invalidatePortMeasurements(port);
       state.combinedModes = [...setup.modes];
       state.combinedEntries = [...setup.entries];
       state.combinedAttemptCount += 1;
@@ -14354,35 +14643,58 @@ continuous_sensor_loop()
         clearTimeout(setup.singleModeWaiter.timer);
       setup.ackWaiter = null;
       setup.singleModeWaiter = null;
+      let recoveryError = null;
       if (
-        setup.locked &&
+        (setup.locked || setup.stage === "unlocking") &&
         this._devices[port]?.attachmentId === state.attachmentId
       ) {
-        await this._send([
-          5,
-          0,
-          LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED,
-          port === "A" ? 0 : 1,
-          0x04,
-        ]).catch(() => {});
-        setup.locked = false;
+        try {
+          await this._send([
+            5,
+            0,
+            LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED,
+            port === "A" ? 0 : 1,
+            0x04,
+          ]);
+          setup.locked = false;
+        } catch (unlockError) {
+          recoveryError = unlockError;
+        }
       }
       if (this._motorPositionModes[port] !== state) return;
-      setup.stage = "failed";
-      state.combinedStatus = "combined-setup-failed";
+      setup.stage = recoveryError ? "recovery-failed" : "failed";
+      state.combinedStatus = recoveryError ? "recovery-failed" : "combined-setup-failed";
       state.combinedFailure = error?.message || String(error);
-      // A firmware/device may advertise a combination that it will not
-      // acknowledge. Keep the APOS single-mode fallback stable for this
-      // attachment; reconnect creates a new state and is the retry boundary.
-      state.combinedRetryBlocked = true;
+      state.combinedAttemptedCandidates = [
+        ...(state.combinedAttemptedCandidates || []),
+        ...(setup?.attemptKey ? [setup.attemptKey] : []),
+      ];
       state.combinedSetup = null;
+      if (recoveryError) {
+        state.combinedRetryBlocked = true;
+        state.aposStatus = "recovery-failed";
+        this._portModes[port] = null;
+        this._invalidatePortMeasurements(port);
+        this._recordCommunicationError(error);
+        this._recordCommunicationError(recoveryError);
+        this._updateMotorPositionDiagnostics(port, state);
+        return;
+      }
       if (this._devices[port]?.attachmentId === state.attachmentId) {
         // Combined mode setup can change the device's active stream while the
         // cached single-mode value still says 3. Force a fresh APOS request
         // after a failed negotiation instead of trusting that stale cache.
         this._portModes[port] = null;
-        await this._setInputMode(port, 3).catch((restoreError) => {
-          state.aposStatus = "subscription-write-failed";
+        await this._setInputMode(port, 3).then(() => {
+          if (this._devices[port]?.attachmentId === state.attachmentId) {
+            state.combinedRetryBlocked = false;
+            this._maybeConfigureCombinedPositionMode(port, state);
+          }
+        }).catch((restoreError) => {
+          state.aposStatus = "recovery-failed";
+          state.combinedStatus = "recovery-failed";
+          state.combinedFailure = restoreError.message || String(restoreError);
+          this._invalidatePortMeasurements(port);
           this._recordCommunicationError(restoreError);
         });
       }
@@ -14452,6 +14764,7 @@ continuous_sensor_loop()
         motorType: device.deviceType,
       };
       let changed = false;
+      const updatedMeasurements = new Set();
       for (let bit = 0; bit < entries.length; bit++) {
         if ((pointer & (1 << bit)) === 0) continue;
         const entry = entries[bit];
@@ -14496,17 +14809,18 @@ continuous_sensor_loop()
           state.aposStatus = "ready";
           state.lastAposReceivedAt = now;
           state.lastAposSource = "port-value-combined-mode-3";
+          updatedMeasurements.add("absolutePosition");
         } else if (mode === 2 && dataSet === 0) {
           if (metadata.name !== "POS" || metadata.symbol !== "DEG" ||
               format.dataType !== 2 || format.decimals !== 0) return;
           next.relativePosition = value;
           next.relativePositionReceivedAt = now;
           next.degreesCounted = value;
-          next.positionResetPending = false;
-          next.positionResetStatus = previous.positionResetPending
-            ? "confirmed-by-pos-sample"
+          next.positionResetPending = previous.positionResetPending === true;
+          next.positionResetStatus = previous.positionResetPending === true
+            ? "pending"
             : previous.positionResetStatus;
-          next.positionResetReadRequestedAt = null;
+          updatedMeasurements.add("relativePosition");
         } else if (mode === 1 && dataSet === 0) {
           const speedPercent = value * Math.pow(10, -format.decimals);
           if (metadata.name !== "SPEED" || metadata.symbol !== "PCT" ||
@@ -14518,6 +14832,7 @@ continuous_sensor_loop()
           next.speedDerived = false;
           next.speedUnit = "percent-of-max";
           next.speedSource = "lwp3-spontaneous-speed-mode";
+          updatedMeasurements.add("speed");
         }
         changed = true;
       }
@@ -14526,6 +14841,10 @@ continuous_sensor_loop()
       next.connectionGeneration = this._connectionGeneration;
       next.attachmentId = device.attachmentId;
       next.modeGeneration = this._sensorModeGenerations[port] || 0;
+      next.measurementModeGenerations = {
+        ...(next.measurementModeGenerations || {}),
+        ...Object.fromEntries([...updatedMeasurements].map((key) => [key, next.modeGeneration])),
+      };
       next.receivedAt = now;
       this._portValues[port] = next;
       if ((pointer & entries.reduce((mask, entry, index) =>
@@ -14567,6 +14886,7 @@ continuous_sensor_loop()
       let offset = 6;
       let colorChanged = false;
       let changed = false;
+      const updatedMeasurements = new Set();
       for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
         if ((pointer & (1 << entryIndex)) === 0) continue;
         const entry = entries[entryIndex];
@@ -14595,6 +14915,7 @@ continuous_sensor_loop()
           next.colorModeStatus = "ready";
           next.colorReceivedAt = now;
           colorChanged = true;
+          updatedMeasurements.add("color");
         } else if (mode === 1 && dataSet === 0) {
           if ((Number.isFinite(metadata.rawRange?.min) && raw < metadata.rawRange.min) ||
               (Number.isFinite(metadata.rawRange?.max) && raw > metadata.rawRange.max)) continue;
@@ -14607,6 +14928,7 @@ continuous_sensor_loop()
           next.reflectionUnit = "%";
           next.reflectionReceivedAt = now;
           next.reflectionMode = 1;
+          updatedMeasurements.add("reflection");
         } else if (mode === 5 && dataSet >= 0 && dataSet < 4) {
           if (metadata.name !== "RGB I" || metadata.symbol !== "RAW") return;
           const channels = ["red", "green", "blue", "intensity"];
@@ -14625,6 +14947,7 @@ continuous_sensor_loop()
             ? Math.max(channelReceivedAt.red, channelReceivedAt.green, channelReceivedAt.blue)
             : null;
           next.rawColorStatus = rgbReady ? "ready" : "partial";
+          updatedMeasurements.add("colorRaw");
         } else {
           return;
         }
@@ -14635,6 +14958,10 @@ continuous_sensor_loop()
       next.connectionGeneration = this._connectionGeneration;
       next.attachmentId = device.attachmentId;
       next.modeGeneration = this._sensorModeGenerations[port] || 0;
+      next.measurementModeGenerations = {
+        ...(next.measurementModeGenerations || {}),
+        ...Object.fromEntries([...updatedMeasurements].map((key) => [key, next.modeGeneration])),
+      };
       next.combinedPointer = pointer;
       next.combinedReceivedAt = now;
       next.combinedColorStatus = "ready";
@@ -14845,9 +15172,9 @@ continuous_sensor_loop()
           modeValueFormatStatus: positionFormatVerified
             ? "verified"
             : "known-device-format-fallback",
-          positionResetPending: false,
-          positionResetStatus: previous.positionResetPending
-            ? "confirmed-by-pos-sample"
+          positionResetPending: previous.positionResetPending === true,
+          positionResetStatus: previous.positionResetPending === true
+            ? "pending"
             : previous.positionResetStatus,
         };
       } else if (device.type === "motor" && mode === 3 && message.length >= 5) {
@@ -15067,6 +15394,7 @@ continuous_sensor_loop()
           quality,
           distanceModeMetadata: metadata,
           distanceModeStatus: "ready",
+          distanceReceivedAt: now,
         };
         device.distanceModeStatus = "ready";
       } else if (device.type === "force" && mode === 0) {
@@ -15079,7 +15407,16 @@ continuous_sensor_loop()
         if (!Number.isFinite(forceNewtons) || force < metadata.rawRange?.min ||
             force > metadata.rawRange?.max || forceNewtons < metadata.siRange?.min ||
             forceNewtons > metadata.siRange?.max) return;
-        next = { ...next, type: "force", force, forcePercent: force, forceNewtons, forceUnit: "N", pressed: forceNewtons > 0 };
+        next = {
+          ...next,
+          type: "force",
+          force,
+          forcePercent: force,
+          forceNewtons,
+          forceUnit: "N",
+          pressed: forceNewtons > 0,
+          forceReceivedAt: now,
+        };
         if (Boolean(previous.pressed) !== Boolean(next.pressed)) {
           this._sensorEdges.add(
             `force:${port}:${next.pressed ? "pressed" : "released"}`
@@ -15096,6 +15433,7 @@ continuous_sensor_loop()
           ...next,
           type: "matrix3",
           pixels: Array.from(message.slice(4, 13)),
+          matrixReceivedAt: now,
         };
       } else {
         // Do not advance the sample timestamp for malformed or unexpected
@@ -15106,6 +15444,17 @@ continuous_sensor_loop()
       next.connectionGeneration = this._connectionGeneration;
       next.attachmentId = device.attachmentId;
       next.modeGeneration = this._sensorModeGenerations[port] || 0;
+      const measurementKey = device.type === "motor"
+        ? mode === 2 ? "relativePosition" : mode === 3 ? "absolutePosition" : "speed"
+        : device.type === "color"
+          ? mode === 0 ? "color" : mode === 1 ? "reflection" : "colorRaw"
+          : device.type === "distance" ? "distance"
+            : device.type === "force" ? "force" : device.type === "matrix3" ? "matrix" : null;
+      next.measurementModeGenerations = {
+        ...(next.measurementModeGenerations || {}),
+        ...(measurementKey ? {[measurementKey]: next.modeGeneration} : {}),
+        ...(device.type === "force" ? {pressed: next.modeGeneration} : {}),
+      };
       const sensorTelemetry = this._recordNotificationSample(port, next, now);
       this._portValues[port] = {
         ...next,
@@ -15184,8 +15533,25 @@ continuous_sensor_loop()
         throw new Error("SPIKE Essential is not connected");
     }
 
-    _output(port, subcommand, payload, feedback = true) {
+    _motorAngleOperationGuard(port, attachmentId, generation) {
+      return () => this.isConnected() &&
+        this._devices[port]?.type === "motor" &&
+        this._devices[port]?.attachmentId === attachmentId &&
+        generation === (this._motorAngleGenerations[port] || 0);
+    }
+
+    _assertMotorAngleOperationCurrent(isValid, message) {
+      if (typeof isValid === "function" && !isValid()) {
+        throw this._motorAngleCancelledError(message);
+      }
+    }
+
+    _output(port, subcommand, payload, feedback = true, options = {}) {
       const normalizedPort = this._requirePort(port);
+      this._assertMotorAngleOperationCurrent(
+        options.isValid,
+        "Motor command was cancelled before transmission"
+      );
       const portId = normalizedPort === "A" ? 0 : 1;
       const message = [
         6 + payload.length,
@@ -15198,6 +15564,7 @@ continuous_sensor_loop()
       ];
       return this._send(message, {
         priority: this._devices[normalizedPort]?.type === "motor" ? 100 : 60,
+        ...(typeof options.isValid === "function" ? {isValid: options.isValid} : {}),
       });
     }
 
@@ -15329,19 +15696,40 @@ continuous_sensor_loop()
         );
       }
 
-      const baselineSequence = this._absolutePositionSequences[port] || 0;
-      const requestedAt = Date.now();
+      const currentSequence = this._absolutePositionSequences[port] || 0;
+      const baselineSequence = Number.isInteger(options.afterSequence)
+        ? options.afterSequence
+        : currentSequence;
+      const requestedAt = Number.isFinite(options.afterReceivedAt)
+        ? options.afterReceivedAt
+        : Date.now();
       const cached = this._portValues[port];
+      const cachedSequence = Number(cached?.absolutePositionSequence);
+      const cachedSourceMatches =
+        (streamMode === "apos-single" && cached?.absolutePositionSampleSource === "apos-single") ||
+        (streamMode === "apos-combined" && cached?.absolutePositionSampleSource === "apos-combined");
+      const cachedAfterBaseline = Number.isInteger(options.afterSequence)
+        ? Number.isFinite(cachedSequence) && cachedSequence > baselineSequence &&
+          cached.absolutePositionReceivedAt >= requestedAt
+        : !options.requireFresh;
+      const matchesExpectedValue = (value) => {
+        if (typeof options.matchesValue === "function") {
+          return options.matchesValue(value);
+        }
+        return !Number.isFinite(options.expectedValue) ||
+          value === options.expectedValue;
+      };
       if (
-        !options.requireFresh &&
+        cachedAfterBaseline && cachedSourceMatches &&
         this._isCurrentPositionNotificationSample(port, attachmentId, 3, cached) &&
         Number.isFinite(cached?.absolutePosition) &&
-        Number.isFinite(cached.absolutePositionReceivedAt)
+        Number.isFinite(cached.absolutePositionReceivedAt) &&
+        matchesExpectedValue(cached.absolutePosition)
       ) {
         return {
           value: cached.absolutePosition,
           receivedAt: cached.absolutePositionReceivedAt,
-          sequence: baselineSequence,
+          sequence: cachedSequence,
           cached: true,
         };
       }
@@ -15353,6 +15741,9 @@ continuous_sensor_loop()
           generation,
           requestedAt,
           streamMode,
+          expectedValue: options.expectedValue,
+          matchesValue: options.matchesValue,
+          lastObservedValue: null,
           resolve: (sample) => {
             if (waiter.timer) clearTimeout(waiter.timer);
             if (this._absolutePositionWaiters[port] === waiter) {
@@ -15373,7 +15764,7 @@ continuous_sensor_loop()
           waiter.reject(
             Object.assign(
               new Error(`Fresh APOS reading timed out on motor port ${port}`),
-              { code: "ERR_APOS_READ_TIMEOUT" }
+              { code: "ERR_APOS_READ_TIMEOUT", lastObservedValue: waiter.lastObservedValue }
             )
           );
         }, 1000);
@@ -15425,19 +15816,40 @@ continuous_sensor_loop()
         );
       }
 
-      const baselineSequence = this._relativePositionSequences[port] || 0;
-      const requestedAt = Date.now();
+      const currentSequence = this._relativePositionSequences[port] || 0;
+      const baselineSequence = Number.isInteger(options.afterSequence)
+        ? options.afterSequence
+        : currentSequence;
+      const requestedAt = Number.isFinite(options.afterReceivedAt)
+        ? options.afterReceivedAt
+        : Date.now();
       const cached = this._portValues[port];
+      const cachedSequence = Number(cached?.relativePositionSequence);
+      const cachedSourceMatches =
+        (streamMode === "pos-single" && cached?.relativePositionSampleSource === "pos-single") ||
+        (streamMode === "pos-combined" && cached?.relativePositionSampleSource === "pos-combined");
+      const cachedAfterBaseline = Number.isInteger(options.afterSequence)
+        ? Number.isFinite(cachedSequence) && cachedSequence > baselineSequence &&
+          cached.relativePositionReceivedAt >= requestedAt
+        : !options.requireFresh;
+      const matchesExpectedValue = (value) => {
+        if (typeof options.matchesValue === "function") {
+          return options.matchesValue(value);
+        }
+        return !Number.isFinite(options.expectedValue) ||
+          value === options.expectedValue;
+      };
       if (
-        !options.requireFresh &&
+        cachedAfterBaseline && cachedSourceMatches &&
         this._isCurrentPositionNotificationSample(port, attachmentId, 2, cached) &&
         Number.isFinite(cached?.relativePosition) &&
-        Number.isFinite(cached.relativePositionReceivedAt)
+        Number.isFinite(cached.relativePositionReceivedAt) &&
+        matchesExpectedValue(cached.relativePosition)
       ) {
         return {
           value: cached.relativePosition,
           receivedAt: cached.relativePositionReceivedAt,
-          sequence: baselineSequence,
+          sequence: cachedSequence,
           cached: true,
         };
       }
@@ -15449,6 +15861,9 @@ continuous_sensor_loop()
           generation,
           requestedAt,
           streamMode,
+          expectedValue: options.expectedValue,
+          matchesValue: options.matchesValue,
+          lastObservedValue: null,
           resolve: (sample) => {
             if (waiter.timer) clearTimeout(waiter.timer);
             if (this._relativePositionWaiters[port] === waiter) {
@@ -15469,7 +15884,13 @@ continuous_sensor_loop()
           waiter.reject(
             Object.assign(
               new Error(`Fresh POS reading timed out on motor port ${port}`),
-              {code: "ERR_POS_READ_TIMEOUT"}
+              {
+                code: Number.isFinite(options.expectedValue)
+                  ? "ERR_MOTOR_POSITION_RESET_UNCONFIRMED"
+                  : "ERR_POS_READ_TIMEOUT",
+                lastObservedValue: waiter.lastObservedValue,
+                expectedValue: options.expectedValue,
+              }
             )
           );
         }, 1000);
@@ -15485,6 +15906,11 @@ continuous_sensor_loop()
     _recordAposSample(port, value, source, receivedAt) {
       const sequence = (this._absolutePositionSequences[port] || 0) + 1;
       this._absolutePositionSequences[port] = sequence;
+      this._portValues[port] = {
+        ...(this._portValues[port] || {}),
+        absolutePositionSequence: sequence,
+        absolutePositionSampleSource: source,
+      };
       const waiter = this._absolutePositionWaiters[port];
       if (
         !waiter ||
@@ -15498,14 +15924,24 @@ continuous_sensor_loop()
         (waiter.streamMode === "apos-single" && source === "apos-single") ||
         (waiter.streamMode === "apos-combined" &&
           source === "apos-combined");
-      if (sourceMatches) {
+      const expectedMatches = typeof waiter.matchesValue === "function"
+        ? waiter.matchesValue(value)
+        : !Number.isFinite(waiter.expectedValue) || value === waiter.expectedValue;
+      if (sourceMatches && expectedMatches) {
         waiter.resolve({ value, receivedAt, sequence });
+      } else if (Number.isFinite(value)) {
+        waiter.lastObservedValue = value;
       }
     }
 
     _recordRelativePositionSample(port, value, source, receivedAt) {
       const sequence = (this._relativePositionSequences[port] || 0) + 1;
       this._relativePositionSequences[port] = sequence;
+      this._portValues[port] = {
+        ...(this._portValues[port] || {}),
+        relativePositionSequence: sequence,
+        relativePositionSampleSource: source,
+      };
       const waiter = this._relativePositionWaiters[port];
       if (
         !waiter ||
@@ -15518,10 +15954,23 @@ continuous_sensor_loop()
       const sourceMatches =
         (waiter.streamMode === "pos-single" && source === "pos-single") ||
         (waiter.streamMode === "pos-combined" && source === "pos-combined");
-      if (sourceMatches) waiter.resolve({value, receivedAt, sequence});
+      const expectedMatches = typeof waiter.matchesValue === "function"
+        ? waiter.matchesValue(value)
+        : !Number.isFinite(waiter.expectedValue) || value === waiter.expectedValue;
+      if (sourceMatches && expectedMatches) {
+        waiter.resolve({value, receivedAt, sequence});
+      } else if (Number.isFinite(value)) {
+        waiter.lastObservedValue = value;
+      }
     }
 
-    _waitForMotorOutputFeedback(port, attachmentId, generation, timeoutMs) {
+    _waitForMotorOutputFeedback(
+      port,
+      attachmentId,
+      generation,
+      timeoutMs,
+      positionMode = null
+    ) {
       if (this._outputFeedbackWaiters[port]) {
         return Promise.reject(
           new Error(`A motor command is already awaiting feedback on port ${port}`)
@@ -15541,6 +15990,9 @@ continuous_sensor_loop()
           generation,
           requestedAtMonotonic: this._monotonicNow(),
           sawProgress: false,
+          positionMode,
+          positionSequenceAtProgress: null,
+          progressAt: null,
           resolve: (value) => settle(resolve, value),
           reject: (error) => settle(reject, error),
           timer: setTimeout(() => {
@@ -15605,7 +16057,17 @@ continuous_sensor_loop()
           );
           continue;
         }
-        if (status & 0x01) waiter.sawProgress = true;
+        if (status & 0x01 && !waiter.sawProgress) {
+          waiter.sawProgress = true;
+          waiter.progressAt = Date.now();
+          if (waiter.positionMode === 3) {
+            waiter.positionSequenceAtProgress =
+              this._absolutePositionSequences[port] || 0;
+          } else if (waiter.positionMode === 2) {
+            waiter.positionSequenceAtProgress =
+              this._relativePositionSequences[port] || 0;
+          }
+        }
         if (waiter.sawProgress && status & 0x01) {
           this._motorOutputActive[port] = true;
         }
@@ -15617,7 +16079,14 @@ continuous_sensor_loop()
           this._motorOutputActive[port] = false;
           const latencyMs = Math.max(0, this._monotonicNow() - waiter.requestedAtMonotonic);
           this._recordMotorCommandLatency(port, latencyMs);
-          waiter.resolve({ status, receivedAt: Date.now(), latencyMs });
+          waiter.resolve({
+            status,
+            receivedAt: Date.now(),
+            latencyMs,
+            positionMode: waiter.positionMode,
+            positionSequenceAtProgress: waiter.positionSequenceAtProgress,
+            progressAt: waiter.progressAt,
+          });
         }
         // 0x08 (idle) alone is not proof that this requested command completed.
       }
@@ -15688,7 +16157,16 @@ continuous_sensor_loop()
       const deceleration = this._rampPreset(
         params.deceleration_profile ?? acceleration
       );
-      await this._configureRampProfile(port, acceleration, deceleration);
+      const isValid = this._motorAngleOperationGuard(
+        port,
+        attachmentId,
+        generation
+      );
+      await this._configureRampProfile(port, acceleration, deceleration, {isValid});
+      this._assertMotorAngleOperationCurrent(
+        isValid,
+        "Absolute angle move cancelled while setting its ramp profile"
+      );
       const directedSpeed = Math.min(100, speedPercent) * (delta > 0 ? 1 : -1);
       const estimatedMotionMs =
         (degrees / (Math.max(1, speedPercent) * 3.6)) * 1000;
@@ -15700,23 +16178,26 @@ continuous_sensor_loop()
         port,
         attachmentId,
         generation,
-        completionTimeoutMs
+        completionTimeoutMs,
+        3
       );
       feedback.catch(() => {});
+      let feedbackResult;
       try {
-        await Promise.all([
+        const results = await Promise.all([
           this._output(port, LWP3Output.START_SPEED_FOR_DEGREES, [
             ...this._int32(degrees),
             directedSpeed & 0xff,
             100,
             stopMode === "coast" ? 0 : stopMode === "hold" ? 126 : 127,
             0x11,
-          ]).then((result) => {
+          ], true, {isValid}).then((result) => {
             this._motorOutputActive[port] = true;
             return result;
           }),
           feedback,
         ]);
+        feedbackResult = results[1];
       } catch (error) {
         this._outputFeedbackWaiters[port]?.reject(error);
         throw error;
@@ -15733,7 +16214,19 @@ continuous_sensor_loop()
         port,
         attachmentId,
         generation,
-        {requireFresh: true}
+        {
+          requireFresh: true,
+          afterSequence: feedbackResult.positionSequenceAtProgress,
+          afterReceivedAt: feedbackResult.progressAt,
+          matchesValue: (value) => {
+            const normalized = ((value % 360) + 360) % 360;
+            const error = Math.min(
+              (normalized - target + 360) % 360,
+              (target - normalized + 360) % 360
+            );
+            return error <= 5;
+          },
+        }
       );
       const actual = ((final.value % 360) + 360) % 360;
       const error = Math.min(
@@ -15758,8 +16251,17 @@ continuous_sensor_loop()
       return preset;
     }
 
-    async _configureRampProfile(port, acceleration, deceleration = acceleration) {
+    async _configureRampProfile(
+      port,
+      acceleration,
+      deceleration = acceleration,
+      options = {}
+    ) {
       this._requireMotor(port);
+      this._assertMotorAngleOperationCurrent(
+        options.isValid,
+        "Motor command cancelled before ramp configuration"
+      );
       const device = this._devices[port];
       const attachmentId = device.attachmentId;
       const accelerationPreset = this._rampPreset(acceleration);
@@ -15781,17 +16283,24 @@ continuous_sensor_loop()
         port,
         LWP3Output.SET_ACCELERATION_TIME,
         encodeTime(accelerationMs),
-        false
+        false,
+        {isValid: options.isValid}
+      );
+      this._assertMotorAngleOperationCurrent(
+        options.isValid,
+        "Motor command cancelled during acceleration setup"
       );
       await this._output(
         port,
         LWP3Output.SET_DECELERATION_TIME,
         encodeTime(decelerationMs),
-        false
+        false,
+        {isValid: options.isValid}
       );
-      if (this._devices[port]?.attachmentId !== attachmentId) {
+      if (this._devices[port]?.attachmentId !== attachmentId ||
+          (options.isValid && !options.isValid())) {
         throw this._motorAngleCancelledError(
-          "Motor attachment changed while setting its ramp profile"
+          "Motor operation changed while setting its ramp profile"
         );
       }
       this._rampProfiles[port] = {
@@ -15848,7 +16357,16 @@ continuous_sensor_loop()
       if (!Number.isFinite(target) || Math.abs(target) > 2147483647) {
         throw this._unsupportedError("relative target position must be a 32-bit number");
       }
+      const isValid = this._motorAngleOperationGuard(
+        port,
+        attachmentId,
+        generation
+      );
       await this._ensureMotorPositionMode(port, 2);
+      this._assertMotorAngleOperationCurrent(
+        isValid,
+        "Relative angle move cancelled while selecting POS"
+      );
       try {
       const initial = await this._requestFreshRelativePosition(
         port,
@@ -15875,7 +16393,12 @@ continuous_sensor_loop()
       const useProfile = await this._configureRampProfile(
         port,
         acceleration,
-        deceleration
+        deceleration,
+        {isValid}
+      );
+      this._assertMotorAngleOperationCurrent(
+        isValid,
+        "Relative angle move cancelled while setting its ramp profile"
       );
       const estimatedMotionMs =
         (degrees / (Math.max(1, speedPercent) * 3.6)) * 1000;
@@ -15887,23 +16410,26 @@ continuous_sensor_loop()
         port,
         attachmentId,
         generation,
-        completionTimeoutMs
+        completionTimeoutMs,
+        2
       );
       feedback.catch(() => {});
+      let feedbackResult;
       try {
-        await Promise.all([
+        const results = await Promise.all([
           this._output(port, LWP3Output.START_SPEED_FOR_DEGREES, [
             ...this._int32(degrees),
             (Math.min(100, speedPercent) * (delta > 0 ? 1 : -1)) & 0xff,
             100,
             stopMode === "coast" ? 0 : stopMode === "hold" ? 126 : 127,
             useProfile,
-          ]).then((result) => {
+          ], true, {isValid}).then((result) => {
             this._motorOutputActive[port] = true;
             return result;
           }),
           feedback,
         ]);
+        feedbackResult = results[1];
       } catch (error) {
         this._outputFeedbackWaiters[port]?.reject(error);
         throw error;
@@ -15920,7 +16446,12 @@ continuous_sensor_loop()
         port,
         attachmentId,
         generation,
-        {requireFresh: true}
+        {
+          requireFresh: true,
+          afterSequence: feedbackResult.positionSequenceAtProgress,
+          afterReceivedAt: feedbackResult.progressAt,
+          matchesValue: (value) => Math.abs(value - target) <= 5,
+        }
       );
       if (Math.abs(final.value - target) > 5) {
         throw Object.assign(
@@ -15939,10 +16470,30 @@ continuous_sensor_loop()
 
     async _resetMotorPosition(port, position) {
       this._requireMotor(port);
+      const target = Number(position);
+      if (!Number.isInteger(target) || target < -2147483648 || target > 2147483647) {
+        throw this._unsupportedError("reset position must be a signed 32-bit integer");
+      }
+      return this._queueMotorAngleOperation(port, generation =>
+        this._resetMotorPositionNow(port, target, generation)
+      );
+    }
+
+    async _resetMotorPositionNow(port, position, generation) {
+      this._requireMotor(port);
       const device = this._devices[port];
       const attachmentId = device.attachmentId;
-      const previous = this._portValues[port] || {};
+      const isValid = this._motorAngleOperationGuard(
+        port,
+        attachmentId,
+        generation
+      );
       await this._ensureMotorPositionMode(port, 2);
+      this._assertMotorAngleOperationCurrent(
+        isValid,
+        "Motor changed during POS reset setup"
+      );
+      const previous = this._portValues[port] || {};
       if (this._devices[port]?.attachmentId !== attachmentId) {
         throw this._motorAngleCancelledError("Motor changed during POS reset setup");
       }
@@ -15957,37 +16508,75 @@ continuous_sensor_loop()
         receivedAt: null,
         positionResetPending: true,
         positionResetStatus: "pending",
-        positionResetReadRequestedAt: null
+        positionResetTarget: position,
+        positionResetReadRequestedAt: null,
       };
       this._portValues[port] = resetState;
       try {
-        await this._output(port, LWP3Output.WRITE_DIRECT_MODE_DATA, [
-          2,
-          ...this._int32(position)
+        const feedback = this._waitForMotorOutputFeedback(
+          port,
+          attachmentId,
+          generation,
+          1500,
+          2
+        );
+        feedback.catch(() => {});
+        const [, feedbackResult] = await Promise.all([
+          this._output(port, LWP3Output.WRITE_DIRECT_MODE_DATA, [
+            2,
+            ...this._int32(position),
+          ], true, {isValid}),
+          feedback,
         ]);
-        if (this._devices[port]?.attachmentId !== attachmentId) {
+        this._assertMotorAngleOperationCurrent(
+          isValid,
+          "Motor changed before POS reset confirmation"
+        );
+        if (!Number.isFinite(feedbackResult.positionSequenceAtProgress) ||
+            !Number.isFinite(feedbackResult.progressAt)) {
           throw this._motorAngleCancelledError("Motor changed during POS reset");
         }
-        const generation = this._motorAngleGenerations[port] || 0;
         const sample = await this._requestFreshRelativePosition(
           port,
           attachmentId,
           generation,
-          {requireFresh: true}
+          {
+            requireFresh: true,
+            afterSequence: feedbackResult.positionSequenceAtProgress,
+            afterReceivedAt: feedbackResult.progressAt,
+            expectedValue: position,
+          }
+        );
+        this._assertMotorAngleOperationCurrent(
+          isValid,
+          "Motor changed after POS reset"
         );
         this._portValues[port] = {
           ...this._portValues[port],
           positionResetPending: false,
           positionResetStatus: "confirmed-by-pos-sample",
-          positionResetReadRequestedAt: sample.receivedAt
+          positionResetReadRequestedAt: sample.receivedAt,
         };
       } catch (error) {
-        if (this._devices[port]?.attachmentId === attachmentId && this._portValues[port] === resetState) {
-          this._portValues[port] = previous;
+        if (this._devices[port]?.attachmentId === attachmentId &&
+            this._portValues[port]?.positionResetTarget === position &&
+            this._portValues[port]?.positionResetPending === true) {
+          this._portValues[port] = {
+            ...resetState,
+            positionResetPending: false,
+            positionResetStatus: "unconfirmed",
+            positionResetLastObservedValue: Number.isFinite(error?.lastObservedValue)
+              ? error.lastObservedValue
+              : null,
+            relativePosition: null,
+            relativePositionReceivedAt: null,
+            degreesCounted: null,
+            receivedAt: null,
+          };
         }
         throw error;
       } finally {
-        if (this._devices[port]?.attachmentId === attachmentId && this.isConnected()) {
+        if (isValid() && this._devices[port]?.attachmentId === attachmentId) {
           await this._ensureMotorPositionMode(port, 3);
         }
       }
@@ -16947,6 +17536,80 @@ continuous_sensor_loop()
         this._spike3.isConnected() ||
         this._essential.isConnected()
       );
+    }
+
+    isSensorReadingUsable(port, reading, measurement = null, receivedAt = null) {
+      const normalizedPort = String(port || reading?.port || "").trim().toUpperCase();
+      if (!this.isConnected() || !reading) return false;
+      const timestampField = {
+        absolutePosition: "absolutePositionReceivedAt", angle: "absolutePositionReceivedAt",
+        relativePosition: "relativePositionReceivedAt", angleCount: "relativePositionReceivedAt",
+        speed: "speedReceivedAt", power: "powerReceivedAt", color: "colorReceivedAt",
+        reflection: "reflectionReceivedAt", colorRaw: "colorRawReceivedAt", rgb: "colorRawReceivedAt",
+        force: "forceReceivedAt", pressed: "forceReceivedAt", distance: "distanceReceivedAt",
+        matrix: "matrixReceivedAt",
+      }[measurement] || null;
+      // A measurement-specific timestamp is authoritative. In particular, an
+      // explicit null means that measurement has no valid sample; a generic
+      // port timestamp must not make it look fresh.
+      const hasMeasurementTimestamp = timestampField &&
+        Object.prototype.hasOwnProperty.call(reading, timestampField);
+      const sampleAt = hasMeasurementTimestamp
+        ? reading[timestampField]
+        : Number.isFinite(receivedAt) ? receivedAt : reading.receivedAt;
+      if (!Number.isFinite(sampleAt) || sampleAt <= 0 || sampleAt > Date.now()) return false;
+
+      if (measurement === "imu") {
+        if (this._activeProtocol !== "spike3") return false;
+        const hub = this._spike3;
+        const telemetry = hub._diagnostics.notificationTelemetry;
+        return sampleAt === hub._diagnostics.lastImuReceivedAt &&
+          telemetry.sessionId === hub._connectionSession &&
+          Date.now() - sampleAt <= SPIKE3_DEVICE_NOTIFICATION_FRESH_MS;
+      }
+
+      if (!SpikePorts.includes(normalizedPort)) return false;
+
+      if (this._activeProtocol === "essential") {
+        const hub = this._essential;
+        const device = hub._devices[normalizedPort];
+        if (!device || reading.type !== device.type ||
+            reading.connectionGeneration !== hub._connectionGeneration ||
+            reading.attachmentId !== device.attachmentId) return false;
+        const measurementKey = measurement === "angle" ? "absolutePosition" :
+          measurement === "angleCount" ? "relativePosition" :
+            measurement === "rgb" ? "colorRaw" : measurement;
+        const currentGeneration = hub._sensorModeGenerations[normalizedPort] || 0;
+        return Number.isInteger(reading.measurementModeGenerations?.[measurementKey]) &&
+          reading.measurementModeGenerations[measurementKey] === currentGeneration &&
+          reading.sampleSource?.startsWith("lwp3-spontaneous-") === true;
+      }
+
+      if (this._activeProtocol === "spike3") {
+        const hub = this._spike3;
+        const observation = hub._portObservations[normalizedPort];
+        if (!observation || observation.sessionId !== hub._connectionSession ||
+            observation.type !== reading.type || observation.deviceType !== reading.deviceType ||
+            !Number.isFinite(observation.lastObservedAt) ||
+            Date.now() - observation.lastObservedAt > SPIKE3.PORT_OBSERVATION_STALE_MS) return false;
+        const source = measurement === "reflection"
+          ? reading.reflectionSampleSource || reading.sampleSource : reading.sampleSource;
+        if (source === "spike3-device-notification") {
+          return reading.connectionSession === hub._connectionSession &&
+            Date.now() - sampleAt <= SPIKE3_DEVICE_NOTIFICATION_FRESH_MS;
+        }
+        if (source === "spike3-controller-notification" && measurement === "reflection") {
+          const telemetry = hub._diagnostics.reflectionTelemetry;
+          return reading.reflectionStatus === "received" &&
+            reading.reflectionConnectionSession === hub._connectionSession &&
+            reading.reflectionConfigurationGeneration === hub._reflectionConfigurationGeneration &&
+            reading.reflectionWorkerBootId === telemetry.workerBootId &&
+            hub._controllerReady && Number.isFinite(telemetry.lastWorkerHeartbeatAt) &&
+            Date.now() - telemetry.lastWorkerHeartbeatAt <= SPIKE3_CONTROLLER_SENSOR_FRESH_MS &&
+            Date.now() - sampleAt <= SPIKE3_CONTROLLER_SENSOR_FRESH_MS;
+        }
+      }
+      return false;
     }
 
     _emitNoTransport() {
@@ -19690,6 +20353,8 @@ continuous_sensor_loop()
         sourceURL: SPIKE_EXTENSION_SOURCE_URL,
         modelChangeEvent: HubRouter.MODEL_CHANGE_EVENT,
         getState: () => this.getControlCenterState(),
+        isSensorReadingUsable: (port, reading, measurement, receivedAt) =>
+          this._peripheral.isSensorReadingUsable(port, reading, measurement, receivedAt),
         getSupportedBlockOpcodes: (model) =>
           this.getSupportedBlockOpcodes(model),
         setDistanceSensorMode: (port, mode) =>
@@ -19933,7 +20598,7 @@ continuous_sensor_loop()
         if (
           hub._controllerReady &&
           runningSlot === 0 &&
-          hub._controllerVersion === "brickwright-spike-controller/4"
+          hub._controllerVersion === "brickwright-spike-controller/5"
         ) {
           this._writeControllerSlot(0, deviceId || undefined);
           hub._recordDiagnosticEvent("internal-controller-reused", {
@@ -19987,7 +20652,7 @@ continuous_sensor_loop()
                 code: "ERR_CONTROLLER_NOT_READY",
               });
             }
-            if (hub._controllerVersion !== "brickwright-spike-controller/4") {
+            if (hub._controllerVersion !== "brickwright-spike-controller/5") {
               throw Object.assign(
                 new Error("The saved Brickwright controller must be updated"),
                 { code: "ERR_CONTROLLER_UPDATE_REQUIRED" }
@@ -20026,7 +20691,7 @@ continuous_sensor_loop()
         assertCurrent();
         if (
           hub._controllerReady &&
-          hub._controllerVersion !== "brickwright-spike-controller/4" &&
+          hub._controllerVersion !== "brickwright-spike-controller/5" &&
           savedSlot === 0 &&
           runningSlot === null
         ) {
@@ -23256,7 +23921,7 @@ continuous_sensor_loop()
       const reading = this._peripheral.portValues[port];
       if (
         reading?.type !== "motor" ||
-        !this._hasFreshPortReading(reading, port) ||
+        !this._hasFreshPortReading(reading, port, "power") ||
         !Number.isFinite(reading.power) ||
         reading.power < -10000 ||
         reading.power > 10000
@@ -23271,7 +23936,7 @@ continuous_sensor_loop()
         peripheral._activeProtocol === "spike3" ||
         peripheral._activeProtocol === "essential"
       ) {
-        if (!this._hasFreshPortReading(peripheral.portValues?.[port], port)) return "";
+        if (!this._hasFreshPortReading(peripheral.portValues?.[port], port, "absolutePosition")) return "";
         const position =
           peripheral._sensors?.motorPositions?.[port] ||
           peripheral.portValues?.[port];
@@ -23292,7 +23957,7 @@ continuous_sensor_loop()
 
     getRelativePosition(args) {
       const port = Cast.toString(args.PORT).trim().toUpperCase();
-      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port)) return "";
+      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port, "relativePosition")) return "";
       const altData = this._peripheral._sensors.motorPositions[port];
       if (typeof altData?.relativePosition === "number")
         return altData.relativePosition;
@@ -23301,7 +23966,7 @@ continuous_sensor_loop()
 
     getAbsolutePosition(args) {
       const port = Cast.toString(args.PORT).trim().toUpperCase();
-      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port)) return "";
+      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port, "absolutePosition")) return "";
       const altData = this._peripheral._sensors.motorPositions[port];
       if (typeof altData?.absolutePosition === "number")
         return altData.absolutePosition;
@@ -23310,7 +23975,7 @@ continuous_sensor_loop()
 
     getSpeed(args) {
       const port = Cast.toString(args.PORT).trim().toUpperCase();
-      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port)) return "";
+      if (!this._hasFreshPortReading(this._peripheral.portValues[port], port, "speed")) return "";
       const altData = this._peripheral._sensors.motorPositions[port];
       const value = Number.isFinite(altData?.speed)
         ? altData
@@ -23505,7 +24170,12 @@ continuous_sensor_loop()
       if (this._peripheral._activeProtocol !== "spike3") return true;
       const receivedAt =
         this._peripheral.active?._diagnostics?.lastImuReceivedAt;
-      return this._hasFreshSensorTimestamp(receivedAt, SPIKE3_DEVICE_NOTIFICATION_FRESH_MS);
+      return this._peripheral.isSensorReadingUsable(
+        "hub",
+        { receivedAt },
+        "imu",
+        receivedAt
+      );
     }
     _hasFreshPrimeControllerReading() {
       if (this._peripheral._activeProtocol !== "spike3") return true;
@@ -23731,18 +24401,7 @@ continuous_sensor_loop()
       const active = this._peripheral.active;
       if (this._peripheral._activeProtocol === "essential") return "";
       if (!this._hasFreshPrimeControllerReading()) return "";
-      const receivedAt = active?._lastControllerSensorReceivedAt;
-      if (
-        Number.isFinite(receivedAt) &&
-        this._hasFreshSensorTimestamp(receivedAt, "HUB")
-      ) {
-        return active._lastControllerGesture || "none";
-      }
-      const states = this._peripheral.gestures || {};
-      const name = ["tapped", "doubletapped", "shake", "freefall"].find(
-        (gesture) => states[gesture] === true
-      );
-      return name || "";
+      return active?._lastControllerGesture || "none";
     }
     setYawFace(args) {
       const face = Cast.toString(args.FACE).trim().toLowerCase();
@@ -23890,49 +24549,16 @@ continuous_sensor_loop()
     }
 
     // Sensors
-    _hasFreshPortReading(portData, port = portData?.port) {
-      return this._hasFreshModeReading(portData, portData?.receivedAt, port);
+    _hasFreshPortReading(portData, port = portData?.port, measurement = null) {
+      return this._hasFreshModeReading(portData, portData?.receivedAt, port, measurement);
     }
     _hasFreshModeReading(portData, receivedAt, port = portData?.port, measurement = null) {
-      if (!Number.isFinite(receivedAt)) return false;
-      const sampleSource = measurement === "reflection"
-        ? portData?.reflectionSampleSource || portData?.sampleSource
-        : portData?.sampleSource;
-      if (sampleSource?.startsWith("lwp3-spontaneous-") &&
-          this._peripheral._essential?.isConnected?.() &&
-          portData.connectionGeneration === this._peripheral._essential._connectionGeneration &&
-          portData.attachmentId === this._peripheral._essential._devices?.[port]?.attachmentId) {
-        return true;
-      }
-      if (this._peripheral._activeProtocol === "spike3") {
-        const hub = this._peripheral._spike3;
-        const observation = hub?._portObservations?.[port];
-        const currentObservation = Boolean(hub?.isConnected() &&
-          Number.isFinite(observation?.lastObservedAt) &&
-          observation.sessionId === hub._connectionSession &&
-          observation.type === portData?.type &&
-          observation.deviceType === portData?.deviceType &&
-          Date.now() - observation.lastObservedAt <= SPIKE3.PORT_OBSERVATION_STALE_MS);
-        if (!currentObservation) return false;
-        if (sampleSource === "spike3-device-notification") {
-          return portData.connectionSession === hub._connectionSession &&
-            Date.now() - receivedAt <= SPIKE3_DEVICE_NOTIFICATION_FRESH_MS;
-        }
-        if (sampleSource === "spike3-controller-notification" && measurement === "reflection") {
-          const workerHeartbeatAt = hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt;
-          return portData.reflectionStatus === "received" &&
-            portData.reflectionConnectionSession === hub._connectionSession &&
-            hub._controllerReady &&
-            Number.isFinite(workerHeartbeatAt) &&
-            Date.now() - workerHeartbeatAt <= SPIKE3_CONTROLLER_SENSOR_FRESH_MS;
-        }
-      }
-      return false;
+      return this._peripheral.isSensorReadingUsable(port, portData, measurement, receivedAt);
     }
     _forceSensorValue(portData, port) {
       if (
         portData?.type !== "force" ||
-        !this._hasFreshPortReading(portData, port) ||
+        !this._hasFreshPortReading(portData, port, "force") ||
         !Number.isFinite(portData.force) ||
         portData.force < 0 ||
         portData.force > 100
@@ -23954,7 +24580,7 @@ continuous_sensor_loop()
       if (
         portData?.type === "distance" &&
         typeof portData.distance === "number" &&
-        this._hasFreshPortReading(portData, port)
+        this._hasFreshPortReading(portData, port, "distance")
       ) {
         return portData.distance;
       }
@@ -23965,7 +24591,7 @@ continuous_sensor_loop()
       const reading = this._peripheral.portValues[port];
       if (
         reading?.type !== "distance" ||
-        !this._hasFreshPortReading(reading, port) ||
+        !this._hasFreshPortReading(reading, port, "distance") ||
         !Number.isFinite(reading.distance) ||
         reading.distance < 0
       ) return false;
@@ -24030,7 +24656,7 @@ continuous_sensor_loop()
       if (!this._needs("ambient")) return "";
       const port = Cast.toString(args.PORT).trim().toUpperCase();
       const portData = this._peripheral.portValues[port];
-      return this._hasFreshPortReading(portData, port) &&
+      return this._hasFreshPortReading(portData, port, "ambient") &&
         typeof portData?.ambient === "number"
         ? portData.ambient
         : "";
@@ -24124,7 +24750,7 @@ continuous_sensor_loop()
         return this._peripheral._consumeSensorEdge(`force:${port}:${state}`);
       }
       if (portData && portData.type === "force" &&
-        this._hasFreshPortReading(portData, port)) {
+        this._hasFreshPortReading(portData, port, "force")) {
         switch (state) {
           case "pressed":
             return portData.pressed;
@@ -25044,7 +25670,7 @@ continuous_sensor_loop()
         !portData ||
         portData.type !== "distance" ||
         typeof portData.distance !== "number" ||
-        !this._hasFreshPortReading(portData, port)
+        !this._hasFreshPortReading(portData, port, "distance")
       )
         return "";
       const cm = portData.distance;

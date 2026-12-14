@@ -369,9 +369,23 @@ function controllerSensorTunnelMessage(snapshot) {
   ]);
 }
 
-function controllerReflectionTunnelMessage({sequence, hubTick, samples = [], errors = []}) {
+function controllerReflectionTunnelMessage({
+  sequence,
+  hubTick,
+  samples = [],
+  errors = [],
+  bootId = 1,
+  generation = 0,
+  metrics = null,
+}) {
+  const normalizedSamples = samples.map((sample, index) => sample.length === 3
+    ? [...sample, (sequence + index) & 0x7fffffff]
+    : sample);
   const payload = new TextEncoder().encode(
-    JSON.stringify({e: "reflection", q: sequence, h: hubTick, v: samples, x: errors}) + "\n"
+    JSON.stringify({
+      e: "reflection", b: bootId, g: generation, q: sequence, h: hubTick,
+      v: normalizedSamples, x: errors, ...(metrics ? {m: metrics} : {}),
+    }) + "\n"
   );
   return Uint8Array.from([
     0x32,
@@ -938,7 +952,7 @@ function attachFakeControllerHub(
     helloResponseDelayMs = 0,
     suppressReadyMarker = false,
     ignoreFirstHellos = 0,
-    controllerVersion = 4,
+    controllerVersion = 5,
     failProgramFlowStart = false,
     failClearSlots = [],
   } = {}
@@ -1617,6 +1631,9 @@ test("Prime color reports use numeric IDs, reject invalid colors, and retain fre
 
   hub._controllerReady = true;
   hub._diagnostics.controllerStatus = "ready";
+  // This isolated parser test starts from an already-configured reflection
+  // worker; the integration test below exercises the topology handshake.
+  hub._reflectionPortsConfigured = "A:";
   state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
     sequence: 1,
     hubTick: 100,
@@ -1626,7 +1643,6 @@ test("Prime color reports use numeric IDs, reject invalid colors, and retain fre
   assert.equal(hub.portValues.A.reflection, 42);
   assert.ok(Number.isFinite(reflectionReceivedAt));
   assert.ok(Number.isFinite(hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt));
-
   state.device.tx.emit(packMessage(notification(colorRecord({color: 77}))));
   assert.equal(state.ext.getColor({PORT: "A"}), "");
   assert.equal(hub.portValues.A.colorStatus, "invalid");
@@ -1662,6 +1678,7 @@ test("Prime reflection comes from autonomous controller notifications shared by 
   state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
     sequence: 1,
     hubTick: 100,
+    generation: hub._reflectionConfigurationGeneration,
     samples: [[0, 37, 100]],
   })));
   assert.equal(state.ext.getReflection({PORT: "A"}), 37);
@@ -1672,28 +1689,44 @@ test("Prime reflection comes from autonomous controller notifications shared by 
   );
   assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 1);
 
-  // A stationary value remains valid while the hub worker heartbeat continues;
-  // it is not resent or counted as a new measurement.
+  // A new read result equal to the previous value must still be transported
+  // and replace its timestamp. A heartbeat without a sample cannot refresh it.
+  const firstSampleAt = hub.portValues.A.reflectionReceivedAt;
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 2,
+    hubTick: 200,
+    generation: hub._reflectionConfigurationGeneration,
+    samples: [[0, 37, 200]],
+  })));
+  assert.ok(hub.portValues.A.reflectionReceivedAt >= firstSampleAt);
+  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 2);
+
   const stationaryReceivedAt = Date.now() - 5000;
   hub.portValues.A.reflectionReceivedAt = stationaryReceivedAt;
   state.device.tx.emit(packMessage(notification(colorRecord({color: 5}))));
   state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
-    sequence: 2,
-    hubTick: 600,
+    sequence: 3,
+    hubTick: 300,
+    generation: hub._reflectionConfigurationGeneration,
   })));
-  assert.equal(state.ext.getReflection({PORT: "A"}), 37);
-  assert.equal(hub.portValues.A.reflectionReceivedAt, stationaryReceivedAt);
-  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 1);
+  assert.equal(state.ext.getReflection({PORT: "A"}), "",
+    "a heartbeat cannot make a stale measurement current");
+  assert.equal(hub.portValues.A.reflectionReceivedAt, stationaryReceivedAt,
+    "a heartbeat by itself cannot make an old measurement current");
+  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 2);
 
   hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt = Date.now() - 1501;
   assert.equal(state.ext.getReflection({PORT: "A"}), "",
     "a silent controller worker invalidates the visible value");
   state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
-    sequence: 3,
-    hubTick: 1100,
+    sequence: 4,
+    hubTick: 400,
+    generation: hub._reflectionConfigurationGeneration,
+    samples: [[0, 37, 400]],
   })));
   assert.equal(state.ext.getReflection({PORT: "A"}), 37,
-    "a spontaneous worker heartbeat restores the still-current stationary value");
+    "a fresh identical-valued sample restores the visible value");
+  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 3);
 
   for (let index = 0; index < 20; index++) {
     state.ext.getReflection({PORT: "A"});
@@ -1711,8 +1744,8 @@ test("Prime reflection comes from autonomous controller notifications shared by 
   assert.doesNotMatch(sensorWorker, /_reflection_ports|reflection_due/,
     "reflection sampling is separate from the auxiliary 250ms worker");
   assert.match(reflectionWorker, /color_sensor\.reflection\(PORTS\[port_name\]\)/);
-  assert.match(reflectionWorker, /_reflection_last_values\.get\(port_name\) != value/,
-    "unchanged readings are not resent as new samples");
+  assert.doesNotMatch(reflectionWorker, /_reflection_last_values\.get\(port_name\)\s*!=\s*value/,
+    "value equality must not suppress a read result");
   assert.match(reflectionWorker, /_ticks_diff\(now, _reflection_last_heartbeat\) >= 500/,
     "stationary cached values stay usable through a separate worker heartbeat");
   assert.match(source, /runloop\.run\(_main\(\), _text_worker\(\), _job_worker\(\), _sensor_worker\(\), _reflection_worker\(\)\)/);
@@ -1792,12 +1825,20 @@ test("Prime hub sensor freshness does not change when Scratch reads a value", as
   state.device.tx.emit(packMessage(notification(imuRecord({yaw: 123}))));
   const {ext} = state;
   const hub = ext._peripheral._spike3;
+  const api = state.runtime.brickwrightSpikePrimeControl;
   hub._diagnostics.lastImuReceivedAt = Date.now() - 200;
+  const receivedAt = hub._diagnostics.lastImuReceivedAt;
+  assert.equal(api.isSensorReadingUsable("hub", {receivedAt}, "imu", receivedAt), true);
   assert.equal(ext.getAngle({AXIS: "yaw"}), 12.3);
   const writesBefore = state.device.writes.length;
   assert.equal(ext.getAngle({AXIS: "yaw"}), 12.3);
   assert.equal(state.device.writes.length, writesBefore,
     "a Scratch cache read emits no BLE request");
+  hub._diagnostics.lastImuReceivedAt = Date.now() - 3000;
+  const staleReceivedAt = hub._diagnostics.lastImuReceivedAt;
+  assert.equal(api.isSensorReadingUsable("hub", {receivedAt: staleReceivedAt}, "imu", staleReceivedAt), false);
+  assert.equal(ext.getAngle({AXIS: "yaw"}), "",
+    "Scratch and the control center API reject the same expired IMU sample");
 });
 
 test("truncated motor records are rejected without replacing the last angle", async () => {
@@ -2513,7 +2554,7 @@ test("controller installation is non-modal, CRC-checked, transferred, started, a
   const original = Buffer.from(fakeHub.slots.get(19));
   const result = await state.ext.installHubController({ SLOT: 19 });
   assert.equal(result.protocol, "brickwright-spike-controller");
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.deepEqual(state.confirmationCalls, []);
   assert.deepEqual(state.alertCalls, []);
   assert.equal(fakeHub.running, true);
@@ -2578,7 +2619,7 @@ test("controller installation is non-modal, CRC-checked, transferred, started, a
   );
   const diagnostics = JSON.parse(state.ext.getCommunicationDiagnostics());
   assert.equal(diagnostics.controllerStatus, "ready");
-  assert.equal(diagnostics.controllerVersion, "brickwright-spike-controller/4");
+  assert.equal(diagnostics.controllerVersion, "brickwright-spike-controller/5");
   assert.equal(diagnostics.controllerInstallAttempt.outcome, "ready");
   assert.equal(
     diagnostics.controllerInstallAttempt.lastSuccessfulStage,
@@ -3224,7 +3265,7 @@ test("control center exposes an explicit read-only controller verification actio
 
   const result = await api.verifyController();
 
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.equal(fakeHub.helloCount, 1);
   assert.equal(
     JSON.parse(state.ext.getCommunicationDiagnostics()).lastWrite
@@ -3265,7 +3306,7 @@ test("control center explicitly restarts only the current hub's saved controller
   state.clock.advance(100);
   const result = await firstStart;
 
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.equal(result.slot, 19);
   assert.equal(fakeHub.running, true);
   assert.equal(
@@ -3362,7 +3403,7 @@ test("legacy explicit slot recovery registers only after a fresh start and hello
 
   const result = await api.recoverControllerSlot(6);
 
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.equal(result.registeredSlot, 6);
   assert.equal(fakeHub.startCount, startsBeforeRecovery + 1);
   assert.equal(api.getState().controllerSlot, 6);
@@ -3496,7 +3537,7 @@ test("control center installs to slot 0 by default without a migration", async (
   const result =
     await state.runtime.brickwrightSpikePrimeControl.installController();
 
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.equal(fakeHub.currentUpload.slot, 0);
   assert.equal(fakeHub.running, true);
   assert.equal(
@@ -3637,7 +3678,7 @@ test("reinstall stops the running controller before clearing and replacing the s
   assert.ok(clearMessageIndex < startMessageIndex);
   assert.equal(fakeHub.events[stopIndex].slot, 6);
   assert.ok(fakeHub.receivedCommands.includes("controller.stop_all"));
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.equal(fakeHub.running, true);
   assert.equal(hub._runningControllerSlot, 6);
   await state.ext.setPixel({ X: 1, Y: 1, BRIGHTNESS: 100 });
@@ -5775,7 +5816,9 @@ test("Essential POS reset switches modes, confirms POS with a real sample, and r
   ), "POS reset command should run after the verified mode switch");
   assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
     "POS reset waits for a spontaneous confirmation, not a host read");
+  device.emitLWP3([5, 0, 0x82, 0, 0x01]);
   device.emitLWP3([8, 0, 0x45, 0, 0, 0, 0, 0]);
+  device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await tick();
   await reset;
   const reading = ext._peripheral.portValues.A;
@@ -5860,6 +5903,48 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
   assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
     "Combined Mode reports values spontaneously; the PC sends no periodic reads");
 });
+
+test("Essential Combined Mode motor setup tries every verified advertised candidate before stopping", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
+  await tick();
+  await advertiseEssentialApos(state, 0, {combinable: true});
+  await acknowledgeEssentialApos(state, 0);
+  const router = state.ext._peripheral._essential;
+  const positionState = router._motorPositionModes.A;
+  router._maybeConfigureCombinedPositionMode("A", positionState);
+  await waitUntil(() => positionState.combinedSetup,
+    `first verified motor Combined Mode candidate: ${JSON.stringify({state: positionState, writes: device.writes.filter(message => message[2] === 0x41 || message[2] === 0x42)})}`);
+  assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 2, 1]);
+  const firstSetup = positionState.combinedSetup;
+
+  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
+  device.rx.writeValueWithoutResponse = async packet => {
+    await originalWrite(packet);
+    const message = device.writes.at(-1);
+    if (message[2] === 0x41 && message[4] === 3) {
+      device.emitLWP3([10, 0, 0x47, ...message.slice(3, 10)]);
+    }
+  };
+  await router._failCombinedPositionMode(
+    "A", positionState, firstSetup, new Error("reject preferred three-mode candidate")
+  );
+  await waitUntil(() => positionState.combinedSetup?.attemptKey === "0:3,2",
+    "second advertised motor Combined Mode candidate");
+  assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 2]);
+  assert.deepEqual(Array.from(positionState.combinedAttemptedCandidates), ["0:3,2,1"]);
+  const secondSetup = positionState.combinedSetup;
+
+  await router._failCombinedPositionMode(
+    "A", positionState, secondSetup, new Error("reject two-mode candidate")
+  );
+  await waitUntil(() => positionState.combinedSetup?.attemptKey === "0:3,1",
+    "third advertised motor Combined Mode candidate");
+  assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 1]);
+  assert.deepEqual(Array.from(positionState.combinedAttemptedCandidates), ["0:3,2,1", "0:3,2"]);
+});
 test("Essential switches to verified mode-2 POS on demand and reset restores APOS", async () => {
   const state = setup({ hubKind: "essential" });
   await connectEssential(state);
@@ -5909,7 +5994,9 @@ test("Essential switches to verified mode-2 POS on demand and reset restores APO
   ), "the POS reset command should be sent");
   assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
     "POS reset does not send a host-side read");
+  device.emitLWP3([5, 0, 0x82, 0, 0x01]);
   device.emitLWP3([8, 0, 0x45, 0, 10, 0, 0, 0]);
+  device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await tick();
   await reset;
   assert.deepEqual(
@@ -6019,8 +6106,13 @@ test("Essential motor reset waits for a fresh POS sample after the reset write",
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x81 && message[5] === 0x51 && message[6] === 2
   ), "POS reset output");
+  device.emitLWP3([5, 0, 0x82, 0, 0x01]);
   device.emitLWP3([8, 0, 0x45, 0, 0x55, 0, 0, 0]);
   await tick();
+  assert.equal(ext._peripheral.portValues.A.positionResetPending, true,
+    "a delayed pre-reset value cannot confirm a different reset target");
+  device.emitLWP3([8, 0, 0x45, 0, 0, 0, 0, 0]);
+  device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await reset;
   assert.equal(ext._peripheral.portValues.A.relativePosition, null);
   assert.equal(ext._peripheral.portValues.A.position, null);
@@ -6357,6 +6449,39 @@ test("Essential color Combined Mode follows the advertised mask and preserves de
   assert.equal(ext._peripheral.portValues.A.red, 100);
   assert.equal(ext.getReflection({PORT: "A"}), 66);
   assert.equal(ext.getColorRGB({PORT: "A", CHANNEL: "green"}), 200);
+});
+
+test("Essential color Combined Mode retries the next verified advertised candidate", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorPortInformation(state, 0, [0x0063]);
+  emitEssentialColorModeMetadata(state, 0, 0);
+  emitEssentialColorModeMetadata(state, 0, 1);
+  emitEssentialColorModeMetadata(state, 0, 5);
+  const router = ext._peripheral._essential;
+  const colorState = router._devices.A.colorModes;
+  await waitUntil(() => colorState.combinedSetup, "first color Combined Mode candidate");
+  assert.deepEqual(Array.from(colorState.combinedSetup.modes), [0, 1, 5]);
+  const firstSetup = colorState.combinedSetup;
+
+  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
+  device.rx.writeValueWithoutResponse = async packet => {
+    await originalWrite(packet);
+    const message = device.writes.at(-1);
+    if (message[2] === 0x41 && message[4] === 0) {
+      device.emitLWP3([10, 0, 0x47, ...message.slice(3, 10)]);
+    }
+  };
+  await router._failCombinedColorMode(
+    "A", colorState, firstSetup, new Error("reject preferred RGB combination")
+  );
+  await waitUntil(() => colorState.combinedSetup?.attemptKey === "0:0,1",
+    "second color Combined Mode candidate");
+  assert.deepEqual(Array.from(colorState.combinedSetup.modes), [0, 1]);
+  assert.deepEqual(Array.from(colorState.combinedAttemptedCandidates), ["0:0,1,5"]);
 });
 
 test("Essential reassembles fragmented LWP3 frames and processes multiple frames from one notification", async () => {
@@ -7352,6 +7477,7 @@ test("Essential relative angle moves use fresh cumulative POS in both directions
     message[2] === 0x81 && message[5] === 0x0b
   );
 
+  let relativeMoveIndex = 0;
   for (const [current, target, expectedDegrees, positive] of [
     [100, 250, 150, true],
     [250, 100, 150, false],
@@ -7371,12 +7497,27 @@ test("Essential relative angle moves use fresh cumulative POS in both directions
     assert.equal(packet[10] < 128, positive, "POS delta controls direction");
     assert.equal(packet.at(-1), 0x11, "configured acceleration/deceleration profile is selected");
 
-    device.emitLWP3([5, 0, 0x82, 0, 0x01]);
-    device.emitLWP3([5, 0, 0x82, 0, 0x02]);
-    await waitUntil(() => essential._relativePositionWaiters.A, "fresh POS waiter after movement");
     assert.equal(positionReads(), 0, "target verification uses the spontaneous POS stream");
-    rawPos(target);
+    if (relativeMoveIndex === 0) {
+      device.emitLWP3([5, 0, 0x82, 0, 0x01]);
+      rawPos(target - 10);
+      await tick();
+      rawPos(target);
+      await tick();
+      device.emitLWP3([5, 0, 0x82, 0, 0x02]);
+    } else {
+      device.emitLWP3([5, 0, 0x82, 0, 0x01]);
+      device.emitLWP3([5, 0, 0x82, 0, 0x02]);
+      await waitUntil(() => essential._relativePositionWaiters.A,
+        "fresh POS waiter after movement");
+      rawPos(target - 10);
+      await tick();
+      assert.ok(essential._relativePositionWaiters.A,
+        "an intermediate post-completion POS does not confirm the final target");
+      rawPos(target);
+    }
     await move;
+    relativeMoveIndex += 1;
   }
 
   const commandsBeforeZero = degreeCommands().length;
@@ -7413,6 +7554,7 @@ test("Essential absolute angle moves use the active APOS cache, await 0x82, and 
   // spontaneous notification stream remains active.
   rawApos(90);
   await tick();
+  let moveIndex = 0;
   for (const [start, target, path, expectedDegrees, positive] of [
     [350, 0, "shortest", 10, true],
     [10, 0, "shortest", 10, false],
@@ -7444,13 +7586,29 @@ test("Essential absolute angle moves use the active APOS cache, await 0x82, and 
     device.emitLWP3([5, 0, 0x82, 0, 0x01]);
     await tick();
     assert.equal(settled, false, "in-progress feedback does not resolve the block");
-    device.emitLWP3([5, 0, 0x82, 0, 0x02]);
-    await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter after completion");
     assert.equal(valueReads(), 0, "target verification uses the spontaneous APOS stream");
-    assert.equal(settled, false, "completion feedback still requires target verification");
-    rawApos(target);
+    if (moveIndex === 0) {
+      rawApos((target + 10) % 360);
+      await tick();
+      rawApos(target);
+      await tick();
+      assert.equal(settled, false,
+        "a target sample before completion cannot resolve the running command");
+      device.emitLWP3([5, 0, 0x82, 0, 0x02]);
+    } else {
+      device.emitLWP3([5, 0, 0x82, 0, 0x02]);
+      await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A,
+        "fresh APOS waiter after completion");
+      assert.equal(settled, false, "completion feedback still requires target verification");
+      rawApos((target + 10) % 360);
+      await tick();
+      assert.equal(settled, false,
+        "an intermediate post-completion APOS does not confirm the final target");
+      rawApos(target);
+    }
     await move;
     assert.equal(settled, true);
+    moveIndex += 1;
   }
 
   const commandsBeforeZero = degreeCommands().length;
@@ -7615,6 +7773,57 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     error => error.code === "ERR_MOTOR_ANGLE_CANCELLED"
   );
   assert.equal(degreeCommands().length, 3, "disconnect sends no speculative motor output");
+});
+
+test("Essential stop during a queued angle ramp cancels every later movement command", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
+  await tick();
+  await advertiseEssentialApos(state, 0);
+  await acknowledgeEssentialApos(state, 0);
+  device.emitLWP3([6, 0, 0x45, 0, 0, 0]);
+  await tick();
+
+  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
+  const outputWrites = [];
+  let signalRampWrite;
+  let releaseRampWrite;
+  const rampWriteStarted = new Promise(resolve => {signalRampWrite = resolve;});
+  const rampWriteGate = new Promise(resolve => {releaseRampWrite = resolve;});
+  let gateRamp = true;
+  device.rx.writeValueWithoutResponse = async packet => {
+    const bytes = Array.from(packet);
+    if (bytes[2] === 0x81) {
+      outputWrites.push(bytes);
+      if (bytes[5] === 0x05 && gateRamp) {
+        gateRamp = false;
+        signalRampWrite();
+        await rampWriteGate;
+      }
+    }
+    await originalWrite(packet);
+  };
+
+  const move = ext.motorRunToPosition({
+    PORT: "A", POSITION: 90, PATH: "shortest", SPEED: 40,
+  });
+  const moveResult = move.then(
+    () => ({error: null}),
+    error => ({error})
+  );
+  await rampWriteStarted;
+  const stop = ext.motorStop({PORT: "A"});
+  releaseRampWrite();
+  await stop;
+  assert.equal((await moveResult).error?.code, "ERR_MOTOR_ANGLE_CANCELLED");
+  assert.equal(outputWrites.some(bytes => bytes[5] === 0x06), false,
+    "deceleration setup is not sent after stop invalidates the generation");
+  assert.equal(outputWrites.some(bytes => bytes[5] === 0x0b), false,
+    "the movement output never follows the stop");
+  assert.equal(outputWrites.some(bytes => bytes[5] === 0x51), true,
+    "the requested brake stop is transmitted");
 });
 
 test("Prime absolute angle paths stay absolute, encode V2 direction, and omit the field for V1", async () => {

@@ -7,7 +7,7 @@ import {
     loadStandardSpikeExtension
 } from '../../lib/spike-prime-extension-loader';
 import {STANDARD_SPIKE_EXTENSION_ID} from '../../lib/extension-gallery-sources';
-import {getSpikeSensorFreshness, isSpikeSensorSampleUsable} from '../../lib/spike-sensor-freshness';
+import {isSpikeSensorSampleUsable} from '../../lib/spike-sensor-freshness';
 
 import styles from './spike-prime-control-center.css';
 
@@ -567,6 +567,9 @@ class SpikePrimeControlCenter extends React.Component {
                             diagnostics
                         };
                     },
+                    isSensorReadingUsable: (port, reading, measurement, receivedAt) =>
+                        typeof router.isSensorReadingUsable === 'function' &&
+                        router.isSensorReadingUsable(port, reading, measurement, receivedAt),
                     connect: async mode => {
                         router.setMode(mode);
                         await router.scan();
@@ -859,6 +862,7 @@ class SpikePrimeControlCenter extends React.Component {
         if (!mode || !reading || !snapshot || !snapshot.connected) return null;
         const motorValues = type === 'motor' ? this.getMotorPositionValues(reading, motor) : null;
         let receivedAt = reading.receivedAt;
+        let measurement = null;
         const getMeasurementReceivedAt = field => {
             for (const source of [reading, motor]) {
                 if (source && Object.prototype.hasOwnProperty.call(source, field)) return source[field];
@@ -869,12 +873,15 @@ class SpikePrimeControlCenter extends React.Component {
         let colorId = null;
         if (type === 'motor') {
             if (mode === 'angle') {
+                measurement = 'absolutePosition';
                 receivedAt = getMeasurementReceivedAt('absolutePositionReceivedAt');
                 value = hasNumber(motorValues.absoluteAngle) ? `${motorValues.absoluteAngle}°` : null;
             } else if (mode === 'angleCount') {
+                measurement = 'relativePosition';
                 receivedAt = getMeasurementReceivedAt('relativePositionReceivedAt');
                 value = hasNumber(motorValues.countedPosition) ? `${motorValues.countedPosition}°` : null;
             } else if (mode === 'speed') {
+                measurement = 'speed';
                 receivedAt = getMeasurementReceivedAt('speedReceivedAt');
                 if (hasNumber(motorValues.speed)) {
                     value = motorValues.speedUnit === 'percent-of-max' ? `${motorValues.speed}%` :
@@ -882,19 +889,23 @@ class SpikePrimeControlCenter extends React.Component {
                             String(motorValues.speed);
                 }
             } else if (mode === 'power' && hasNumber(reading.power)) {
+                measurement = 'power';
                 receivedAt = getMeasurementReceivedAt('powerReceivedAt');
                 value = `${reading.power}%`;
             }
         } else if (type === 'color') {
             if (mode === 'color') {
+                measurement = 'color';
                 receivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorReceivedAt') ?
                     reading.colorReceivedAt : receivedAt;
                 if (Number.isInteger(reading.color) && reading.color >= -1 && reading.color <= 10 &&
                     reading.colorStatus !== 'invalid') colorId = reading.color;
             } else if (mode === 'reflection') {
+                measurement = 'reflection';
                 receivedAt = reading.reflectionReceivedAt;
                 if (hasNumber(reading.reflection)) value = `${reading.reflection}%`;
             } else if (['rgbRaw', 'rgb255', 'red255', 'green255', 'blue255'].includes(mode)) {
+                measurement = 'colorRaw';
                 receivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorRawReceivedAt') ?
                     reading.colorRawReceivedAt : receivedAt;
                 if ([reading.red, reading.green, reading.blue].every(hasNumber)) {
@@ -911,20 +922,23 @@ class SpikePrimeControlCenter extends React.Component {
                 }
             }
         } else if (type === 'force') {
+            measurement = mode === 'pressed' ? 'pressed' : mode === 'force' ? 'force' : null;
             if (mode === 'pressed' && typeof reading.pressed === 'boolean') {
                 value = reading.pressed ? this.getWords().pressed : this.getWords().released;
             } else if (mode === 'force' && hasNumber(reading.forceNewtons)) {
                 value = `${reading.forceNewtons} N`;
             }
         } else if (type === 'distance' && mode === 'distance') {
+            measurement = 'distance';
             const distanceCm = hasNumber(reading.distance) ? reading.distance :
                 hasNumber(reading.distanceMM) ? reading.distanceMM / 10 : null;
             if (hasNumber(distanceCm)) value = `${distanceCm} cm`;
         } else if ((type === 'matrix3' || type === 'matrix5') && mode === 'matrix' && Array.isArray(reading.pixels)) {
+            measurement = 'matrix';
             value = reading.pixels.some(pixel => Number(pixel) > 0) ? 'ON' : 'OFF';
         }
 
-        const freshness = this.getPortFreshness(port, {...reading, receivedAt}, snapshot);
+        const freshness = this.getPortFreshness(port, reading, snapshot, measurement, receivedAt);
         if (!isSpikeSensorSampleUsable(freshness)) return null;
         if (mode === 'color') return colorId === null ? null : {colorId};
         return value === null ? null : {value};
@@ -1232,9 +1246,9 @@ class SpikePrimeControlCenter extends React.Component {
 
     renderSensor (snapshot, value, receivedAt) {
         if (!snapshot || !snapshot.connected) return null;
-        const source = snapshot.protocol === 'spike3' ? 'prime-notification' : 'essential-notification';
-        const freshness = getSpikeSensorFreshness(receivedAt, this.state.now, source);
-        if (!isSpikeSensorSampleUsable(freshness) || !hasNumber(value)) return null;
+        const api = this.getAPI();
+        if (!api || typeof api.isSensorReadingUsable !== 'function' ||
+            !api.isSensorReadingUsable('hub', {receivedAt}, 'imu', receivedAt) || !hasNumber(value)) return null;
         return <span>{withUnit(value, '°')}</span>;
     }
 
@@ -1334,13 +1348,12 @@ class SpikePrimeControlCenter extends React.Component {
         return null;
     }
 
-    getPortFreshness (port, reading, snapshot) {
+    getPortFreshness (port, reading, snapshot, measurement = null, receivedAt = null) {
         if (!snapshot || !snapshot.connected || !reading) return 'waiting';
-        const sampleSource = reading.sampleSource;
-        const freshnessSource = sampleSource && sampleSource.startsWith('lwp3-spontaneous-') ?
-            'essential-notification' : sampleSource === 'spike3-controller-notification' ?
-                'prime-controller-notification' : 'prime-notification';
-        return getSpikeSensorFreshness(reading.receivedAt, this.state.now, freshnessSource);
+        const api = this.getAPI();
+        if (!api || typeof api.isSensorReadingUsable !== 'function') return 'waiting';
+        return api.isSensorReadingUsable(port, reading, measurement, receivedAt) ?
+            'healthy' : 'waiting';
     }
 
     getMotorPositionValues (reading, motor) {
@@ -1442,16 +1455,22 @@ class SpikePrimeControlCenter extends React.Component {
             portSensor.receivedAt : Number.isFinite(motor && motor.receivedAt) ?
                 motor.receivedAt : observation && observation.lastObservedAt;
         reading.receivedAt = receivedAt;
-        const freshness = this.getPortFreshness(port, reading, snapshot);
-        const usableSample = isSpikeSensorSampleUsable(freshness);
         const motorValues = type === 'motor' ? this.getMotorPositionValues(reading, motor) : null;
-        const detected = Boolean(usableSample && type && snapshot && snapshot.connected &&
-            (Number.isFinite(receivedAt) || hasNumber(reading.position) ||
-                hasNumber(reading.relativePosition) || hasNumber(reading.absolutePosition) ||
-                (motorValues && (hasNumber(motorValues.absoluteAngle) ||
-                    hasNumber(motorValues.countedPosition) || hasNumber(motorValues.speed))) ||
-                hasNumber(reading.forceNewtons) || hasNumber(reading.distanceMM) ||
-                (reading.color !== null && typeof reading.color !== 'undefined')));
+        const detected = Boolean(type && snapshot && snapshot.connected);
+        const absoluteFresh = this.getPortFreshness(port, reading, snapshot,
+            'absolutePosition', reading.absolutePositionReceivedAt) === 'healthy';
+        const relativeFresh = this.getPortFreshness(port, reading, snapshot,
+            'relativePosition', reading.relativePositionReceivedAt) === 'healthy';
+        const speedFresh = this.getPortFreshness(port, reading, snapshot,
+            'speed', reading.speedReceivedAt) === 'healthy';
+        const forceFresh = this.getPortFreshness(port, reading, snapshot,
+            'force', reading.forceReceivedAt) === 'healthy';
+        const pressedFresh = this.getPortFreshness(port, reading, snapshot,
+            'pressed', reading.forceReceivedAt) === 'healthy';
+        const distanceFresh = this.getPortFreshness(port, reading, snapshot,
+            'distance', reading.distanceReceivedAt) === 'healthy';
+        const matrixFresh = this.getPortFreshness(port, reading, snapshot,
+            'matrix', reading.matrixReceivedAt) === 'healthy';
         const colorDescription = this.getColorName(reading.color);
         const preferenceKey = this.getDisplayPreferenceKey(snapshot, port, reading, type);
         const displayModes = this.getDisplayModes(type, reading, snapshot);
@@ -1459,13 +1478,15 @@ class SpikePrimeControlCenter extends React.Component {
         const colorReceivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorReceivedAt') ?
             reading.colorReceivedAt : receivedAt;
         const colorFresh = Number.isFinite(colorReceivedAt) && isSpikeSensorSampleUsable(
-            this.getPortFreshness(port, {...reading, receivedAt: colorReceivedAt}, snapshot)
+            this.getPortFreshness(port, reading, snapshot, 'color', colorReceivedAt)
         );
         const rawColorReceivedAt = Object.prototype.hasOwnProperty.call(reading, 'colorRawReceivedAt') ?
             reading.colorRawReceivedAt : receivedAt;
         const rawColorFresh = Number.isFinite(rawColorReceivedAt) && isSpikeSensorSampleUsable(
-            this.getPortFreshness(port, {...reading, receivedAt: rawColorReceivedAt}, snapshot)
+            this.getPortFreshness(port, reading, snapshot, 'colorRaw', rawColorReceivedAt)
         );
+        const reflectionFresh = Number.isFinite(reading.reflectionReceivedAt) &&
+            this.getPortFreshness(port, reading, snapshot, 'reflection', reading.reflectionReceivedAt) === 'healthy';
         const speedUnit = motorValues && motorValues.speedUnit === 'percent-of-max' ?
             w.speedPercentUnit : motorValues && motorValues.speedUnit === 'degrees-per-second' ?
                 w.speedDegreesPerSecondUnit : '';
@@ -1498,33 +1519,33 @@ class SpikePrimeControlCenter extends React.Component {
                         </select>
                     </label>
                 ) : null}
-                {type === 'motor' && detected && hasNumber(motorValues.absoluteAngle) ? (
+                {type === 'motor' && detected && absoluteFresh && hasNumber(motorValues.absoluteAngle) ? (
                     <div>{w.absoluteAngle}{': '}{withUnit(motorValues.absoluteAngle, '°')}</div>
                 ) : null}
-                {type === 'motor' && detected && hasNumber(motorValues.countedPosition) ? (
+                {type === 'motor' && detected && relativeFresh && hasNumber(motorValues.countedPosition) ? (
                     <div>{w.countedAngle}{': '}{withUnit(motorValues.countedPosition, '°')}</div>
                 ) : null}
-                {type === 'motor' && detected && hasNumber(motorValues.speed) ? (
+                {type === 'motor' && detected && speedFresh && hasNumber(motorValues.speed) ? (
                     <div>{motorValues.speedDerived === true || motorValues.speedSource === 'pos-delta' ?
                         w.derivedSpeed : motorValues.speedDerived === false ||
                             motorValues.speedSource === 'measured' ? w.measuredSpeed : w.unknownSpeed}{': '}{
                         motorValues.speed
                     }{speedUnit ? ` ${speedUnit}` : ''}</div>
                 ) : null}
-                {type === 'force' && detected && hasNumber(reading.forceNewtons) ? (
+                {type === 'force' && detected && forceFresh && hasNumber(reading.forceNewtons) ? (
                     <div>{w.forceValue}{': '}{reading.forceNewtons}{' N'}</div>
                 ) : null}
-                {type === 'force' && detected && typeof reading.pressed === 'boolean' ? (
+                {type === 'force' && detected && pressedFresh && typeof reading.pressed === 'boolean' ? (
                     <div>{reading.pressed ? w.pressed : w.released}</div>
                 ) : null}
-                {type === 'distance' && detected ? (
+                {type === 'distance' && detected && distanceFresh ? (
                     <div>
-                        {reading.quality === 'out-of-range' ? w.outOfRange :
-                            hasNumber(reading.distance) || hasNumber(reading.distanceMM) ?
+                        {reading.quality !== 'out-of-range' &&
+                            (hasNumber(reading.distance) || hasNumber(reading.distanceMM) ?
                                 `${w.distanceValue}: ${withUnit(
                                     hasNumber(reading.distance) ? reading.distance : reading.distanceMM / 10,
                                     'cm'
-                                )}` : null}
+                                )}` : null)}
                     </div>
                 ) : null}
                 {type === 'distance' && effectiveModel === 'essential' ? (
@@ -1546,7 +1567,7 @@ class SpikePrimeControlCenter extends React.Component {
                     <>
                         {colorFresh && Number.isInteger(reading.color) && colorDescription ?
                             <div>{w.colorValue}{': '}{colorDescription}{' ('}{reading.color}{')'}</div> : null}
-                        {Number.isFinite(reading.reflectionReceivedAt) && hasNumber(reading.reflection) ?
+                        {reflectionFresh && hasNumber(reading.reflection) ?
                             <div>{w.reflection}{': '}{withUnit(reading.reflection, '%')}</div> : null}
                         {rawColorFresh && [reading.red, reading.green, reading.blue].every(hasNumber) ?
                             <div>
@@ -1554,7 +1575,7 @@ class SpikePrimeControlCenter extends React.Component {
                             </div> : null}
                     </>
                 ) : null}
-                {type === 'matrix3' && detected && Array.isArray(reading.pixels) ?
+                {type === 'matrix3' && detected && matrixFresh && Array.isArray(reading.pixels) ?
                     <div>{w.matrix}{': '}{reading.pixels.length}</div> : null}
             </div>
         );

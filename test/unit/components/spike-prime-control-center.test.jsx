@@ -39,6 +39,26 @@ describe('SPIKE Prime control center', () => {
             extensionId: 'spikeprime',
             hubRouterId: 'test-router',
             getState: jest.fn(() => snapshot),
+            isSensorReadingUsable: jest.fn((port, reading, measurement, receivedAt) => {
+                if (!snapshot.connected || !reading) return false;
+                const timestampField = {
+                    absolutePosition: 'absolutePositionReceivedAt',
+                    relativePosition: 'relativePositionReceivedAt',
+                    speed: 'speedReceivedAt',
+                    power: 'powerReceivedAt',
+                    color: 'colorReceivedAt',
+                    reflection: 'reflectionReceivedAt',
+                    colorRaw: 'colorRawReceivedAt',
+                    force: 'forceReceivedAt',
+                    pressed: 'forceReceivedAt',
+                    distance: 'distanceReceivedAt',
+                    matrix: 'matrixReceivedAt'
+                }[measurement];
+                const sampleAt = timestampField && Object.prototype.hasOwnProperty.call(reading, timestampField) ?
+                    reading[timestampField] : Number.isFinite(receivedAt) ? receivedAt : reading.receivedAt;
+                return Number.isFinite(sampleAt) && sampleAt > 0 && sampleAt <= Date.now() &&
+                    Date.now() - sampleAt <= 3000;
+            }),
             setDisplayDemands: jest.fn(() => Promise.resolve(true)),
             supports: jest.fn(() => true),
             connect: jest.fn(() => Promise.resolve()),
