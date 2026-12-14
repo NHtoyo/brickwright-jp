@@ -833,10 +833,7 @@ describe('SPIKE Prime control center', () => {
         component.update();
 
         expect(localStorage.getItem('brickwright.spikePrime.portDisplay.v1')).toContain('"prime:A:motor:48":"speed"');
-        expect(api.setDisplayDemands).toHaveBeenLastCalledWith(expect.objectContaining({
-            A: {type: 'motor', measurement: 'speed'},
-            B: {type: 'motor', measurement: 'angle'}
-        }));
+        expect(api.setDisplayDemands).not.toHaveBeenCalled();
         expect(component.find('[aria-label^="A:"]').prop('aria-label')).toContain('18%');
         expect(component.find('[aria-label^="B:"]').prop('aria-label')).toContain('45°');
         component.unmount();

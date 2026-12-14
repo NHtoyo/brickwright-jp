@@ -1,22 +1,14 @@
-export const getSpikeSensorFreshness = (receivedAt, now, requestSource) => {
-    if (!Number.isFinite(receivedAt) || !Number.isFinite(now) || receivedAt > now) return 'waiting';
-    const age = now - receivedAt;
-    if (requestSource === 'display') {
-        // A UI-only read can legitimately span the bounded 250 ms LWP3 read
-        // timeout plus one retry. Keep the last measurement visible through
-        // that single recovery window without relaxing Scratch reporter age.
-        if (age <= 300) return 'healthy';
-        if (age <= 1000) return 'delayed';
-        return 'stopped';
-    }
-    const active = requestSource === true || requestSource === 'scratch';
-    if (active) {
-        if (age <= 150) return 'healthy';
-        if (age <= 300) return 'delayed';
-        return 'stopped';
-    }
-    return age <= 500 ? 'healthy' : 'stale';
+// Sensor values are cached from unsolicited hub notifications. Scratch and UI
+// share the same sample and neither consumer changes the hub's stream.
+export const getSpikeSensorFreshness = (receivedAt, now, source) => {
+    if (!Number.isFinite(receivedAt) || receivedAt <= 0 || !Number.isFinite(now) || receivedAt > now) return 'waiting';
+
+    // LWP3 delta notifications may be silent indefinitely while a sensor is
+    // stationary. Attachment/session changes invalidate these samples.
+    if (source === 'essential-notification' || source === 'change-notification') return 'healthy';
+
+    const maxAge = source === 'prime-controller-notification' ? 1500 : 500;
+    return now - receivedAt <= maxAge ? 'healthy' : 'stopped';
 };
 
-export const isSpikeSensorSampleUsable = freshness =>
-    freshness === 'healthy' || freshness === 'delayed';
+export const isSpikeSensorSampleUsable = freshness => freshness === 'healthy';

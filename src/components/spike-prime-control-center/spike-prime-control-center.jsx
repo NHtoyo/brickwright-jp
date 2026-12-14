@@ -439,12 +439,11 @@ class SpikePrimeControlCenter extends React.Component {
             extensionSourceConflict: null
         };
         this.mounted = false;
-        this.poll = null;
+        this.renderTimer = null;
         this.modelSelectionTouched = false;
         this.routerAdapters = new WeakMap();
         this.currentConnectionIdentity = null;
         this.lastDesktopActivitySignature = null;
-        this.lastDisplayDemandRefreshAt = 0;
         this.projectRunning = Boolean(props.vm.runtime && props.vm.runtime.running);
         this.handleProjectStarted = () => {
             this.projectRunning = true;
@@ -481,7 +480,8 @@ class SpikePrimeControlCenter extends React.Component {
         this.props.vm.runtime.on('PROJECT_STOP_ALL', this.handleProjectStopped);
         this.loadStandardExtension();
         this.refresh();
-        this.poll = setInterval(this.refresh, 33);
+        // Repaint the shared cache only; this timer never requests sensor data.
+        this.renderTimer = setInterval(this.refresh, 33);
     }
 
     componentWillUnmount () {
@@ -490,7 +490,7 @@ class SpikePrimeControlCenter extends React.Component {
         this.props.vm.removeListener('PERIPHERAL_REQUEST_ERROR', this.handlePeripheralRequestError);
         this.props.vm.runtime.removeListener('PROJECT_START', this.handleProjectStarted);
         this.props.vm.runtime.removeListener('PROJECT_STOP_ALL', this.handleProjectStopped);
-        if (this.poll) clearInterval(this.poll);
+        if (this.renderTimer) clearInterval(this.renderTimer);
     }
 
     async loadStandardExtension () {
@@ -577,10 +577,6 @@ class SpikePrimeControlCenter extends React.Component {
                     connectPeripheral: peripheralId => router.connect(peripheralId),
                     setMode: mode => router.setMode(mode),
                     setHubModel: () => {},
-                    setDisplayDemands: demands => {
-                        if (router.setDisplayDemands) return router.setDisplayDemands(demands);
-                        return Promise.resolve(false);
-                    },
                     disconnect: () => router.disconnect(),
                     stop: () => router.stopAll()
                 });
@@ -642,7 +638,6 @@ class SpikePrimeControlCenter extends React.Component {
             });
         }
         this.currentConnectionIdentity = nextConnectionIdentity;
-        this.syncDisplayDemands(api, snapshot);
         const controllerSlot = snapshot && Number.isInteger(snapshot.controllerSlot) ?
             snapshot.controllerSlot : null;
         const savedControllerConfirmation = this.state.savedControllerConfirmation;
@@ -935,42 +930,6 @@ class SpikePrimeControlCenter extends React.Component {
         return value === null ? null : {value};
     }
 
-    syncDisplayDemands (api, snapshot, force = false) {
-        if (!api || typeof api.setDisplayDemands !== 'function') return;
-        const now = Date.now();
-        if (!force && now - this.lastDisplayDemandRefreshAt < 700) return;
-        this.lastDisplayDemandRefreshAt = now;
-        const demands = {};
-        if (snapshot && snapshot.connected) {
-            for (const port of PORTS) {
-                if (!this.shouldShowPort(port, snapshot)) continue;
-                const portSensor = snapshot.portSensors && snapshot.portSensors[port];
-                const motor = snapshot.motorPorts && snapshot.motorPorts[port];
-                const devices = snapshot.portDevices ||
-                    (snapshot.diagnostics && snapshot.diagnostics.portDevices);
-                const reading = {
-                    ...((devices && devices[port]) || {}),
-                    ...(motor || {}),
-                    ...(portSensor || {}),
-                    ...(this.getPortObservation(port, snapshot) || {})
-                };
-                const type = this.getPortType(reading, motor);
-                const measurement = this.getDisplayPreference(snapshot, port, reading, type);
-                if (measurement) demands[port] = {type, measurement};
-            }
-        }
-        try {
-            const result = api.setDisplayDemands(demands);
-            if (result && typeof result.catch === 'function') {
-                result.catch(error => {
-                    if (this.mounted) this.setState({error: error.message || String(error)});
-                });
-            }
-        } catch (error) {
-            if (this.mounted) this.setState({error: error.message || String(error)});
-        }
-    }
-
     handleTogglePanel () {
         this.setState(state => ({open: !state.open}));
     }
@@ -989,7 +948,7 @@ class SpikePrimeControlCenter extends React.Component {
 
     handleHubModelChanged (event) {
         const selectedHubModel = event.target.value;
-        // A poll can run between the user's selection and the extension API
+        // A render tick can run between the user's selection and the extension API
         // applying it. Keep the explicit choice until the view is reloaded;
         // otherwise an older `getState()` snapshot snaps the select back to
         // Auto and, in particular, exposes slot controls for Essential.
@@ -1254,8 +1213,7 @@ class SpikePrimeControlCenter extends React.Component {
             // Preferences remain active for this session if storage is unavailable.
         }
         this.setState({displayPreferences}, () => {
-            this.lastDisplayDemandRefreshAt = 0;
-            this.syncDisplayDemands(this.getAPI(), this.state.snapshot, true);
+            this.refresh();
         });
     }
 
@@ -1274,10 +1232,8 @@ class SpikePrimeControlCenter extends React.Component {
 
     renderSensor (snapshot, value, receivedAt) {
         if (!snapshot || !snapshot.connected) return null;
-        const active = Boolean(snapshot.diagnostics && snapshot.diagnostics.sensorDemand &&
-            snapshot.diagnostics.sensorDemand.ports && snapshot.diagnostics.sensorDemand.ports.HUB &&
-            snapshot.diagnostics.sensorDemand.ports.HUB.active);
-        const freshness = getSpikeSensorFreshness(receivedAt, this.state.now, active);
+        const source = snapshot.protocol === 'spike3' ? 'prime-notification' : 'essential-notification';
+        const freshness = getSpikeSensorFreshness(receivedAt, this.state.now, source);
         if (!isSpikeSensorSampleUsable(freshness) || !hasNumber(value)) return null;
         return <span>{withUnit(value, '°')}</span>;
     }
@@ -1379,19 +1335,12 @@ class SpikePrimeControlCenter extends React.Component {
     }
 
     getPortFreshness (port, reading, snapshot) {
-        const schedulerPort = snapshot && snapshot.diagnostics && snapshot.diagnostics.sensorScheduler &&
-            snapshot.diagnostics.sensorScheduler.ports && snapshot.diagnostics.sensorScheduler.ports[port];
-        const demandPort = snapshot && snapshot.diagnostics && snapshot.diagnostics.sensorDemand &&
-            snapshot.diagnostics.sensorDemand.ports && snapshot.diagnostics.sensorDemand.ports[port];
-        const scratchActive = Boolean(schedulerPort && schedulerPort.scratchDemandActive) ||
-            Boolean(demandPort && demandPort.active) ||
-            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.scratchDemandActive);
-        const displayActive = Boolean(schedulerPort && schedulerPort.displayDemandActive) ||
-            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.displayDemandActive);
-        const legacyActive = Boolean(schedulerPort && schedulerPort.active) ||
-            Boolean(reading && reading.sensorTelemetry && reading.sensorTelemetry.active);
-        const requestSource = scratchActive ? 'scratch' : displayActive ? 'display' : legacyActive;
-        return getSpikeSensorFreshness(reading && reading.receivedAt, this.state.now, requestSource);
+        if (!snapshot || !snapshot.connected || !reading) return 'waiting';
+        const sampleSource = reading.sampleSource;
+        const freshnessSource = sampleSource && sampleSource.startsWith('lwp3-spontaneous-') ?
+            'essential-notification' : sampleSource === 'spike3-controller-notification' ?
+                'prime-controller-notification' : 'prime-notification';
+        return getSpikeSensorFreshness(reading.receivedAt, this.state.now, freshnessSource);
     }
 
     getMotorPositionValues (reading, motor) {

@@ -634,6 +634,7 @@ async function advertiseEssentialApos(
 ) {
   const { device } = state;
   const capabilities = 0x01 | (combinable ? 0x04 : 0);
+  const inputModes = combinable ? 0x0e : 0x0c;
   device.emitLWP3([
     11,
     0,
@@ -642,14 +643,24 @@ async function advertiseEssentialApos(
     0x01,
     capabilities,
     4,
-    0x0c,
+    inputModes & 0xff,
     0x00,
     0x00,
     0x00,
   ]);
   await tick();
   if (combinable) {
-    device.emitLWP3([7, 0, 0x43, portId, 0x02, 0x0c, 0x00]);
+    device.emitLWP3([7, 0, 0x43, portId, 0x02, 0x0e, 0x00]);
+    emitEssentialModeMetadata(state, portId, 1, {
+      name: "SPEED", dataType: 0, decimals: 0, symbol: "PCT",
+      min: -100, max: 100, rawMin: -100, rawMax: 100,
+      pctMin: -100, pctMax: 100,
+    });
+    emitEssentialModeMetadata(state, portId, 2, {
+      name: "POS", dataType: 2, decimals: 0, symbol: "DEG",
+      min: -360, max: 360, rawMin: -360, rawMax: 360,
+      pctMin: -100, pctMax: 100,
+    });
   }
   device.emitLWP3([10, 0, 0x44, portId, 3, 0, 65, 80, 79, 83]);
   device.emitLWP3([10, 0, 0x44, portId, 3, 0x80, 1, dataType, 3, decimals]);
@@ -763,13 +774,19 @@ function emitEssentialColorModeMetadata(state, portId, mode, overrides = {}) {
   if (metadata) emitEssentialModeMetadata(state, portId, mode, {...metadata, ...overrides});
 }
 
-function emitEssentialColorPortInformation(state, portId) {
+function emitEssentialColorPortInformation(state, portId, combinationMasks = []) {
   const port = portId === 0 ? "A" : "B";
-  const request = state.ext._peripheral._essential._portInfoRequests[port]?.[1];
-  if (!request || request.status !== "pending") return;
-  // SPIKE Essential color sensor (type 0x3d): eight input modes (0..7),
-  // no output modes. Capability 0x02 denotes input support.
-  state.device.emitLWP3([11, 0, 0x43, portId, 0x01, 0x02, 8, 0xff, 0x00, 0x00, 0x00]);
+  const requests = state.ext._peripheral._essential._portInfoRequests[port] || {};
+  // The helper defaults to no Combined Mode support. Tests that explicitly
+  // exercise the protocol provide masks captured for that device.
+  if (requests[1]?.status === "pending") {
+    state.device.emitLWP3([11, 0, 0x43, portId, 0x01, 0x02, 8, 0xff, 0x00, 0x00, 0x00]);
+  }
+  if (requests[2]?.status === "pending") {
+    const payload = combinationMasks.flatMap(mask => [mask & 0xff, (mask >> 8) & 0xff]);
+    if (!payload.length) payload.push(0, 0);
+    state.device.emitLWP3([5 + payload.length, 0, 0x43, portId, 0x02, ...payload]);
+  }
 }
 
 function emitEssentialForceModeMetadata(state, portId) {
@@ -817,16 +834,14 @@ test("the bundled SPIKE source contains no blocking alert calls", () => {
   assert.doesNotMatch(source, /\balert\s*\(/, "SPIKE source is modal");
 });
 
-test("sensor freshness uses separate Scratch and UI-only limits", () => {
-  assert.equal(getSpikeSensorFreshness(849, 1000, "scratch"), "delayed",
-    "the UI can show a grace state while Scratch's reporter enforces its own 150 ms limit");
-  assert.equal(getSpikeSensorFreshness(850, 1000, "display"), "healthy",
-    "UI readings have their own cadence");
-  assert.equal(getSpikeSensorFreshness(500, 1000, "display"), "delayed",
-    "a single bounded read recovery does not flicker the UI value");
-  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(500, 1000, "display")), true);
-  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(-1, 1000, "display")), false,
-    "a sustained communication outage hides the sample after the bounded retry window");
+test("notification freshness is shared by Scratch and UI without acquisition leases", () => {
+  assert.equal(getSpikeSensorFreshness(1000, 1000000, "essential-notification"), "healthy",
+    "unchanged LWP3 delta values remain valid until attachment or session changes");
+  assert.equal(getSpikeSensorFreshness(999, 1000, "prime-controller-notification"), "healthy");
+  assert.equal(getSpikeSensorFreshness(0, 1000, "prime-controller-notification"), "waiting");
+  assert.equal(getSpikeSensorFreshness(0, 1000, "essential-notification"), "waiting");
+  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(1000, 1000000, "essential-notification")), true);
+  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(-1, 1000, "essential-notification")), false);
 });
 
 test("transfer message builders match byte vectors from the LEGO upstream serializer", () => {
@@ -1670,23 +1685,18 @@ test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness"
   assert.equal(ext.getMotorPower({PORT: "D"}), "");
 });
 
-test("Prime hub sensors use the active 150 ms and idle 500 ms freshness limits", async () => {
+test("Prime hub sensor freshness does not change when Scratch reads a value", async () => {
   const state = setup();
   await connect(state);
   state.device.tx.emit(packMessage(notification(imuRecord({yaw: 123}))));
   const {ext} = state;
   const hub = ext._peripheral._spike3;
   hub._diagnostics.lastImuReceivedAt = Date.now() - 200;
-  assert.equal(ext.getAngle({AXIS: "yaw"}), "", "a reading older than 150 ms is not used after activation");
-  assert.equal(ext._peripheral.isSensorDemandActive("HUB"), true);
-  hub._diagnostics.lastImuReceivedAt = Date.now() - 120;
   assert.equal(ext.getAngle({AXIS: "yaw"}), 12.3);
-  ext._peripheral.setSensorDemand("HUB", false);
-  hub._diagnostics.lastImuReceivedAt = Date.now() - 400;
-  assert.equal(ext._hasFreshSensorTimestamp(hub._diagnostics.lastImuReceivedAt, "HUB"), true,
-    "idle monitoring retains samples up to 500 ms");
-  hub._diagnostics.lastImuReceivedAt = Date.now() - 501;
-  assert.equal(ext.getAngle({AXIS: "yaw"}), "", "a sample older than 500 ms is stale while idle");
+  const writesBefore = state.device.writes.length;
+  assert.equal(ext.getAngle({AXIS: "yaw"}), 12.3);
+  assert.equal(state.device.writes.length, writesBefore,
+    "a Scratch cache read emits no BLE request");
 });
 
 test("truncated motor records are rejected without replacing the last angle", async () => {
@@ -5437,7 +5447,8 @@ test("Essential uses signed APOS mode 3 for position and keeps cumulative POS se
   assert.equal(ext._peripheral.portValues.A.connected, true);
   assert.equal(ext._peripheral.portValues.A.absolutePositionAvailable, false);
   await acknowledgeEssentialApos(state, 0);
-  assert.deepEqual(device.writes.at(-1), [5, 0, 0x21, 0, 0]);
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
+    "APOS samples arrive through notifications, with no value request");
 
   // LEGO's Medium Angular Motor mode 3 VALUE FORMAT is one signed int16.
   device.emitLWP3([6, 0, 0x45, 0, 0x85, 0xff]); // -123 degrees
@@ -5586,13 +5597,13 @@ test("Essential communication diagnostics include bounded raw LWP3 TX and RX fra
   );
   device.rx.failNextWrite = true;
   await assert.rejects(
-    router._send([5, 0, 0x21, 0, 0]),
+    router._send([6, 0, 0x22, 0, 0, 0x80]),
     /simulated fake-device write failure/
   );
   const failedFrame = JSON.parse(
     ext.getCommunicationDiagnostics()
   ).recentProtocolFrames.at(-1);
-  assert.equal(failedFrame.messageType, 0x21);
+  assert.equal(failedFrame.messageType, 0x22);
   assert.equal(failedFrame.status, "write-failed");
   assert.match(
     failedFrame.error.message,
@@ -5657,16 +5668,12 @@ test("Essential POS reset switches modes, confirms POS with a real sample, and r
   device.emitLWP3([6, 0, 0x45, 0, 0xfa, 0xff]); // -6 degrees
   await tick();
   autoAcknowledgeEssentialPositionModes(state);
-  const readsBefore = device.writes.filter(message =>
-    message[2] === 0x21 && message[3] === 0 && message[4] === 0
-  ).length;
   const reset = ext.resetMotorPosition({ PORT: "A", POSITION: 0 });
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x81 && message[5] === 0x51 && message[6] === 2
   ), "POS reset command should run after the verified mode switch");
-  await waitUntil(() => device.writes.filter(message =>
-    message[2] === 0x21 && message[3] === 0 && message[4] === 0
-  ).length > readsBefore, "POS reset should request a confirming sample");
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
+    "POS reset waits for a spontaneous confirmation, not a host read");
   device.emitLWP3([8, 0, 0x45, 0, 0, 0, 0, 0]);
   await tick();
   await reset;
@@ -5683,7 +5690,7 @@ test("Essential POS reset switches modes, confirms POS with a real sample, and r
   );
 });
 
-test("Essential keeps APOS as the default and does not probe combined mode at attachment", async () => {
+test("Essential uses advertised APOS POS and SPEED Combined Mode notifications", async () => {
   const state = setup({ hubKind: "essential" });
   await connectEssential(state);
   const {device, ext} = state;
@@ -5691,14 +5698,66 @@ test("Essential keeps APOS as the default and does not probe combined mode at at
   await tick();
   await advertiseEssentialApos(state, 0, {combinable: true});
   await acknowledgeEssentialApos(state, 0);
-  device.emitLWP3([6, 0, 0x45, 0, 0x85, 0xff]); // -123 degrees
+  device.emitLWP3([6, 0, 0x45, 0, 0x85, 0xff]); // initial APOS sample: -123 degrees
   await tick();
   const peripheral = ext._peripheral._essential;
+  const motorState = peripheral._motorPositionModes.A;
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x02
+  ), "advertised motor modes are locked for Combined Mode");
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x00, 0x00]);
+
+  let previousSetupCount = device.writes.filter(message => message[2] === 0x41).length;
+  for (const mode of [3, 2, 1]) {
+    await waitUntil(() => device.writes.filter(message =>
+      message[2] === 0x41 && message[3] === 0 && message[4] === mode
+    ).length > (mode === 3 ? 1 : 0), `motor mode ${mode} setup`);
+    const request = device.writes.filter(message =>
+      message[2] === 0x41 && message[3] === 0 && message[4] === mode
+    ).at(-1);
+    const delta = mode === 3 ? 15 : 1;
+    assert.deepEqual(request, [10, 0, 0x41, 0, mode, delta, 0, 0, 0, 1]);
+    device.emitLWP3([10, 0, 0x47, 0, mode, delta, 0, 0, 0, 1]);
+    await tick();
+    previousSetupCount = device.writes.filter(message => message[2] === 0x41).length;
+  }
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
+  ), "APOS, POS, SPEED entries are selected from the advertised combination");
+  const combinedSetup = device.writes.filter(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
+  ).at(-1);
+  assert.deepEqual(combinedSetup, [9, 0, 0x42, 0, 0x01, 0, 0x30, 0x20, 0x10]);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x04
+  ), "Combined Mode is unlocked");
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x07, 0x00]);
+  await tick();
+
+  assert.equal(motorState.combinedStatus, "ready");
+  assert.deepEqual([...motorState.combinedModes], [3, 2, 1]);
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, previousSetupCount);
+
+  // Pointer bits follow the registered mode order: APOS, POS, SPEED.
+  device.emitLWP3([13, 0, 0x46, 0, 0x07, 0, 0x85, 0xff, 0x90, 0x01, 0, 0, 0xdd]);
+  await tick();
   assert.equal(peripheral.portValues.A.absolutePosition, -123);
   assert.equal(peripheral.portValues.A.position, 237);
-  assert.equal(peripheral._motorPositionModes.A.combinedAttemptCount, 0);
-  assert.equal(device.writes.some(message => message[2] === 0x42), false,
-    "combined mode is not probed during ordinary attachment");
+  assert.equal(peripheral.portValues.A.relativePosition, 400);
+  assert.equal(peripheral.portValues.A.speed, -35);
+  assert.equal(peripheral.portValues.A.speedDerived, false);
+  assert.equal(ext.getAbsolutePosition({PORT: "A"}), -123);
+  assert.equal(ext.getRelativePosition({PORT: "A"}), 400);
+  assert.equal(ext.getSpeed({PORT: "A"}), -388);
+
+  // A SPEED-only delta updates that field without clearing APOS or POS.
+  device.emitLWP3([7, 0, 0x46, 0, 0x04, 0, 0xec]);
+  await tick();
+  assert.equal(peripheral.portValues.A.absolutePosition, -123);
+  assert.equal(peripheral.portValues.A.relativePosition, 400);
+  assert.equal(peripheral.portValues.A.speed, -20);
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
+    "Combined Mode reports values spontaneously; the PC sends no periodic reads");
 });
 test("Essential switches to verified mode-2 POS on demand and reset restores APOS", async () => {
   const state = setup({ hubKind: "essential" });
@@ -5741,18 +5800,14 @@ test("Essential switches to verified mode-2 POS on demand and reset restores APO
   await tick();
   assert.equal(router.portValues.A.relativePosition, -25);
   assert.equal(router.portValues.A.position, null);
-  assert.ok(router.portValues.A.speed < 0, "reverse delta is negative speed");
+  assert.equal(router.portValues.A.speed, null, "POS delta is not a measured speed");
 
-  const readsBeforeReset = device.writes.filter(message =>
-    message[2] === 0x21 && message[3] === 0 && message[4] === 0
-  ).length;
   const reset = ext.resetMotorPosition({ PORT: "A", POSITION: 10 });
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x81 && message[5] === 0x51 && message[6] === 2
   ), "the POS reset command should be sent");
-  await waitUntil(() => device.writes.filter(message =>
-    message[2] === 0x21 && message[3] === 0 && message[4] === 0
-  ).length > readsBeforeReset, "POS reset waits for a fresh sample");
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
+    "POS reset does not send a host-side read");
   device.emitLWP3([8, 0, 0x45, 0, 10, 0, 0, 0]);
   await tick();
   await reset;
@@ -5859,23 +5914,13 @@ test("Essential motor reset waits for a fresh POS sample after the reset write",
   await tick();
   autoAcknowledgeEssentialPositionModes(state);
 
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  let injected = false;
-  let resetCommandSent = false;
-  device.rx.writeValueWithoutResponse = async (packet) => {
-    await originalWrite(packet);
-    const message = device.writes.at(-1);
-    if (message[2] === 0x81 && message[5] === 0x51 && message[6] === 2) {
-      resetCommandSent = true;
-    }
-    if (resetCommandSent && !injected && message[2] === 0x21 && message[4] === 0) {
-      injected = true;
-      device.emitLWP3([8, 0, 0x45, 0, 0x55, 0, 0, 0]);
-    }
-  };
-
-  await ext.resetMotorPosition({ PORT: "A", POSITION: 0 });
-  assert.equal(injected, true);
+  const reset = ext.resetMotorPosition({ PORT: "A", POSITION: 0 });
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x81 && message[5] === 0x51 && message[6] === 2
+  ), "POS reset output");
+  device.emitLWP3([8, 0, 0x45, 0, 0x55, 0, 0, 0]);
+  await tick();
+  await reset;
   assert.equal(ext._peripheral.portValues.A.relativePosition, null);
   assert.equal(ext._peripheral.portValues.A.position, null);
   assert.equal(ext._peripheral.portValues.A.positionResetPending, false);
@@ -6122,7 +6167,7 @@ test("Essential sensor feeds update color, distance, and force reporters and hat
   assert.equal(ext.whenForceSensor({ PORT: "A", STATE: "pressed" }), true);
 });
 
-test("Essential display measurement demand uses the scheduler without raising Scratch priority", async () => {
+test("Essential UI and Scratch consume the same color notification cache", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext} = state;
@@ -6132,34 +6177,85 @@ test("Essential display measurement demand uses the scheduler without raising Sc
   emitEssentialColorModeMetadata(state, 0, 1);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x41 && message[3] === 0 && message[4] === 0
-  ), "color mode setup for display demand");
+  ), "single COLOR spontaneous notification setup");
   await acknowledgeEssentialColorMode(state, 0, 0);
-  const poll = ext._peripheral._essential._sensorPollStates.A;
-  const activeUntilBeforeDisplay = poll.activeUntil;
+  device.emitLWP3([5, 0, 0x45, 0, 9]);
+  await tick();
+  const setupWrites = device.writes.filter(message => message[2] === 0x41).length;
+  const beforeReads = device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length;
+  assert.equal(ext.getColor({PORT: "A"}), 9);
+  assert.equal(ext.isColor({PORT: "A", COLOR: "red"}), true);
+  assert.equal(ext.getReflection({PORT: "A"}), "", "an unavailable mode remains unavailable without switching");
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, setupWrites,
+    "Scratch and UI reads do not reconfigure the notification stream");
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, beforeReads,
+    "reporters issue no value read requests");
+});
 
-  await ext._peripheral.setDisplayDemands({
-    A: {type: "color", measurement: "color"},
-  });
-  assert.equal(activeUntilBeforeDisplay, 0);
-  assert.equal(poll.activeUntil, 0, "display demand does not claim Scratch's high-priority lease");
-  assert.ok(poll.displayDemandUntil > ext._peripheral._essential._monotonicNow());
-  assert.equal(ext._peripheral._essential._devices.A.colorModes.displayColorMode, "color");
-  assert.equal(ext._peripheral._essential._pollTargetInterval(poll), 75,
-    "UI-only demand targets 75 ms");
-  assert.equal(ext._peripheral._essential._sensorPollPriority(poll), 20,
-    "UI-only reads are below Scratch measurement priority");
-
-  const scratchSampleAt = Date.now() - 200;
-  poll.activeUntil = ext._peripheral._essential._monotonicNow() + 1000;
-  assert.equal(ext._peripheral._essential._pollTargetInterval(poll), 25,
-    "Scratch demand restores its original 25 ms target even with UI open");
-  assert.equal(ext._peripheral._essential._sensorPollPriority(poll), 30);
-  assert.equal(ext._hasFreshModeReading({receivedAt: scratchSampleAt}, scratchSampleAt, "A"), false,
-    "a display lease does not relax Scratch's 150 ms active freshness limit");
-  poll.activeUntil = 0;
-
-  await ext._peripheral.setDisplayDemands({});
-  assert.equal(ext._peripheral._essential._devices.A.colorModes.displayDemandUntil, 0);
+test("Essential color Combined Mode follows the advertised mask and preserves delta values", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorPortInformation(state, 0, [0x0063]);
+  emitEssentialColorModeMetadata(state, 0, 0);
+  emitEssentialColorModeMetadata(state, 0, 1);
+  emitEssentialColorModeMetadata(state, 0, 5);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x02
+  ), "Combined Mode lock request");
+  device.emitLWP3([7, 0, 0x48, 0, 0, 0, 0]);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ), "COLOR single-mode registration");
+  for (const mode of [0, 1, 5]) {
+    await acknowledgeEssentialColorMode(state, 0, mode);
+    if (mode !== 5) {
+      await waitUntil(() => device.writes.filter(message =>
+        message[2] === 0x41 && message[3] === 0 && message[4] === [0, 1, 5][[0, 1, 5].indexOf(mode) + 1]
+      ).length > 0, `mode ${[0, 1, 5][[0, 1, 5].indexOf(mode) + 1]} registration; ` +
+        `colorState=${JSON.stringify(device.protocol === "lwp3" ? ext._peripheral._essential._devices.A.colorModes : null)}; ` +
+        `writes=${JSON.stringify(device.writes.filter(message => message[2] === 0x41 || message[2] === 0x42))}`);
+    }
+  }
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
+  ), "Combined Mode entries");
+  const combineRequest = device.writes.filter(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
+  ).at(-1);
+  assert.deepEqual(combineRequest.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x04
+  ), "Combined Mode unlock");
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x3f, 0x00]);
+  await tick();
+  const combinedState = ext._peripheral._essential._devices.A.colorModes;
+  assert.equal(combinedState.combinedStatus, "ready", JSON.stringify({
+    state: combinedState,
+    writes: device.writes.filter(message => message[2] === 0x41 || message[2] === 0x42),
+    errors: ext._peripheral._essential._recentErrors,
+  }));
+  device.emitLWP3([16, 0, 0x46, 0, 0x3f, 0, 9, 65, 100, 0, 200, 0, 44, 1, 144, 1]);
+  await tick();
+  assert.equal(ext._peripheral.portValues.A.colorRawValue, 9);
+  assert.equal(ext._peripheral.portValues.A.reflection, 65);
+  assert.deepEqual([
+    ext._peripheral.portValues.A.red,
+    ext._peripheral.portValues.A.green,
+    ext._peripheral.portValues.A.blue,
+    ext._peripheral.portValues.A.intensity,
+  ], [100, 200, 300, 400]);
+  const colorTimestamp = ext._peripheral.portValues.A.colorReceivedAt;
+  device.emitLWP3([7, 0, 0x46, 0, 0x02, 0, 66]);
+  await tick();
+  assert.equal(ext._peripheral.portValues.A.reflection, 66);
+  assert.equal(ext._peripheral.portValues.A.colorReceivedAt, colorTimestamp,
+    "a partial Combined Mode notification leaves unchanged color values intact");
+  assert.equal(ext._peripheral.portValues.A.red, 100);
+  assert.equal(ext.getReflection({PORT: "A"}), 66);
+  assert.equal(ext.getColorRGB({PORT: "A", CHANNEL: "green"}), 200);
 });
 
 test("Essential reassembles fragmented LWP3 frames and processes multiple frames from one notification", async () => {
@@ -6265,349 +6361,73 @@ test("Essential rejects the whole multi-port sample before publishing an invalid
   assert.equal(diagnostic.reason, "invalid-measurement-record-port-1-mode-3");
 });
 
-test("Essential REFLT mode returns verified reflection percent through the Scratch reporter", async () => {
+test("Essential reflection reporters only read the configured cache without switching modes", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
-  const {device, ext, clock} = state;
+  const {device, ext} = state;
   device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
   await tick();
   emitEssentialColorModeMetadata(state, 0, 0);
   emitEssentialColorModeMetadata(state, 0, 1);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x41 && message[3] === 0 && message[4] === 0
-  ), "COLOR input format request");
+  ), "single COLOR notification setup");
   await acknowledgeEssentialColorMode(state, 0, 0);
-
-  ext.getReflection({PORT: "A"});
-  clock.advance(200);
-  await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x22 && message[3] === 0 && message[4] === 1
-  ), "REFLT metadata refresh before mode switch");
-  emitEssentialColorModeMetadata(state, 0, 1);
-  await tick();
-  await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x41 && message[3] === 0 && message[4] === 1
-  ), "REFLT input format request");
-  await acknowledgeEssentialColorMode(state, 0, 1);
   device.emitLWP3([5, 0, 0x45, 0, 65]);
   await tick();
-
-  assert.equal(ext._peripheral.portValues.A.reflection, 65);
-  assert.equal(ext.getReflection({PORT: "A"}), 65);
-  assert.equal(ext._peripheral.portValues.A.reflectionUnit, "%");
+  const modeWrites = device.writes.filter(message => message[2] === 0x41).length;
+  assert.equal(ext.getReflection({PORT: "A"}), "",
+    "REFLT is unavailable when this sensor did not advertise a Combined Mode");
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, modeWrites,
+    "a Scratch reporter never changes the subscribed mode");
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false);
 });
 
-test("Essential display selection switches between verified POS and APOS without taking Scratch priority", async () => {
+test("Essential display preference changes do not alter the motor notification mode", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext} = state;
   device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
   await tick();
   await acknowledgeEssentialApos(state, 0);
-  autoAcknowledgeEssentialPositionModes(state);
-  const poll = ext._peripheral._essential._sensorPollStates.A;
-
-  await ext._peripheral.setDisplayDemands({
-    A: {type: "motor", measurement: "angleCount"},
-  });
-  assert.equal(ext._peripheral._essential._portModes.A, 2);
-  assert.equal(ext._peripheral._essential._motorPositionModes.A.displayDemandStatus, "ready");
-  assert.equal(poll.activeUntil, 0, "display selection leaves Scratch's high-priority lease untouched");
-
-  await ext._peripheral.setDisplayDemands({
-    A: {type: "motor", measurement: "angle"},
-  });
-  assert.equal(ext._peripheral._essential._portModes.A, 3);
-  assert.equal(ext._peripheral._essential._motorPositionModes.A.displayDemandStatus, "ready");
+  device.emitLWP3([6, 0, 0x45, 0, 0x2d, 0]);
+  await tick();
+  const modeWrites = device.writes.filter(message => message[2] === 0x41).length;
+  assert.equal(ext.getPosition({PORT: "A"}), 45);
+  assert.equal(ext.getPosition({PORT: "A"}), 45);
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, modeWrites);
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, 0);
 });
 
-test("Essential Port Information requests enforce rolling hub and per-port limits at GATT writes", async () => {
+test("Essential steady-state reads only spontaneous notifications and sends zero periodic value requests", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext, clock} = state;
   const essential = ext._peripheral._essential;
-  essential._devices.A = {type: "sensor", attachmentId: "rate-A"};
-  essential._devices.B = {type: "sensor", attachmentId: "rate-B"};
-  const writes = [];
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  device.rx.writeValueWithoutResponse = async packet => {
-    const message = Array.from(packet);
-    if (message[2] === 0x21 && message[4] === 0) {
-      writes.push({port: message[3] === 0 ? "A" : "B", at: clock._now});
-    }
-    await originalWrite(packet);
-  };
-
-  const requests = [
-    ...Array.from({length: 31}, () => "A"),
-    ...Array.from({length: 20}, () => "B"),
-  ].map(port => essential._send(
-    [5, 0, 0x21, port === "A" ? 0 : 1, 0],
-    {expiresInMs: 10000}
-  ));
-  await settleWithFakeClock(requests, clock);
-
-  const maximumWithinRollingWindow = (entries, port = null) => {
-    const selected = port ? entries.filter(entry => entry.port === port) : entries;
-    return Math.max(0, ...selected.map(start =>
-      selected.filter(entry => entry.at >= start.at && entry.at - start.at < 1000).length
-    ));
-  };
-  assert.equal(writes.length, 51, "all nonexpired demands eventually reach the transport");
-  assert.ok(maximumWithinRollingWindow(writes) <= 40, "hub never exceeds 40 writes in a rolling second");
-  assert.ok(maximumWithinRollingWindow(writes, "A") <= 30, "port A never exceeds 30 writes in a rolling second");
-  assert.ok(maximumWithinRollingWindow(writes, "B") <= 30, "port B never exceeds 30 writes in a rolling second");
-  assert.ok(writes.some(write => write.at >= 1000), "rate-limited requests are deferred until capacity returns");
-});
-
-test("Essential motor output bypasses a rate-limited sensor read without exceeding the read limit", async () => {
-  const state = setup({hubKind: "essential"});
-  await connectEssential(state);
-  const {device, ext, clock} = state;
-  const essential = ext._peripheral._essential;
-  essential._devices.A = {type: "motor", attachmentId: "priority-A"};
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  const writeOrder = [];
-  let releaseFirstWrite;
-  let signalFirstWrite;
-  const firstWriteStarted = new Promise(resolve => { signalFirstWrite = resolve; });
-  const firstWriteGate = new Promise(resolve => { releaseFirstWrite = resolve; });
-  device.rx.writeValueWithoutResponse = async packet => {
-    const message = Array.from(packet);
-    writeOrder.push({message, at: clock._now});
-    if (writeOrder.length === 1) {
-      signalFirstWrite();
-      await firstWriteGate;
-    }
-    await originalWrite(packet);
-  };
-
-  const firstRead = essential._send([5, 0, 0x21, 0, 0], {expiresInMs: 5000});
-  await firstWriteStarted;
-  const queuedReads = Array.from({length: 30}, () => essential._send(
-    [5, 0, 0x21, 0, 0], {expiresInMs: 5000}
-  ));
-  const motorCommand = essential._output("A", 0x01, [0], false);
-  releaseFirstWrite();
-  await settleWithFakeClock([firstRead, ...queuedReads, motorCommand], clock);
-
-  const motorIndex = writeOrder.findIndex(entry => entry.message[2] === 0x81);
-  assert.ok(motorIndex >= 0, "motor output is present in the GATT write log");
-  assert.ok(motorIndex < writeOrder.length - 1, "motor output is not queued behind deferred sensor reads");
-  assert.equal(writeOrder[motorIndex].at, 1000, "first blocked read consumes the per-port window before remaining reads");
-  const readWrites = writeOrder.filter(entry => entry.message[2] === 0x21 && entry.message[4] === 0);
-  assert.ok(readWrites.length <= 31, "only the 30-per-second quota plus the initial write is emitted");
-});
-
-test("Essential recovery requires five uninterrupted seconds of valid frames", async () => {
-  const state = setup({hubKind: "essential"});
-  await connectEssential(state);
-  const {device, ext, clock} = state;
+  const beforeWrites = device.writes.length;
+  await assert.rejects(essential._send([5, 0, 0x21, 0, 0]), error =>
+    error.code === "ERR_SENSOR_POLLING_DISABLED");
+  assert.equal(device.writes.length, beforeWrites, "the value-read request is blocked before BLE");
   device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
   await tick();
   await acknowledgeEssentialApos(state, 0);
-  device.emitLWP3([6, 0, 0x45, 0, 0, 0]);
+  device.emitLWP3([6, 0, 0x45, 0, 0x78, 0]);
   await tick();
-
-  const essential = ext._peripheral._essential;
-  const poll = essential._sensorPollStates.A;
-  poll.activeUntil = essential._monotonicNow() + 20000;
-  poll.currentPollIntervalMs = 200;
-  poll.communicationState = "RECOVERY";
-  poll.consecutiveTimeouts = 4;
-  poll.stableSince = essential._monotonicNow() - 6000;
-  poll.lastValidFrameAt = essential._monotonicNow() - 1000;
-  poll.nextDueAt = Infinity;
-  device.emitLWP3([6, 0, 0x45, 0, 1, 0]);
-  await tick();
-  assert.equal(poll.stableSince, essential._monotonicNow(), "a frame after a one-second gap restarts stability");
-  assert.equal(poll.currentPollIntervalMs, 200, "one recovered frame does not reduce backoff");
-
-  clock.advance(5000);
-  essential._runSensorPollScheduler();
-  assert.equal(poll.stableSince, null, "the scheduler expires a stale recovery interval");
-  device.emitLWP3([6, 0, 0x45, 0, 2, 0]);
-  await tick();
-  assert.equal(poll.currentPollIntervalMs, 200, "a single frame after stale expiry is insufficient");
-
-  for (let sample = 1; sample <= 50; sample++) {
-    clock.advance(100);
-    device.emitLWP3([6, 0, 0x45, 0, sample & 0xff, 0]);
-    await tick();
+  const modeSetupCount = device.writes.filter(message => message[2] === 0x41).length;
+  const valueReadCount = () => device.writes.filter(message =>
+    message[2] === 0x21 && message[4] === 0).length;
+  for (let minute = 0; minute < 10; minute++) {
+    clock.advance(60000);
+    assert.equal(ext.getPosition({PORT: "A"}), 120, "unchanged delta stream sample remains visible");
+    assert.equal(ext.getAbsolutePosition({PORT: "A"}), 120);
+    assert.equal(ext.getRelativePosition({PORT: "A"}), "", "unconfigured POS is not fabricated");
   }
-  assert.equal(poll.currentPollIntervalMs, 100, "five seconds of continuous valid frames halves a 200 ms backoff");
-  assert.equal(poll.communicationState, "RECOVERY", "a remaining backoff stage is not reported as fully normal");
-});
-
-test("Essential polling is demand-aware, fair, bounded, and reports recovery", async () => {
-  const state = setup({hubKind: "essential"});
-  await connectEssential(state);
-  const {device, ext, clock} = state;
-  const essential = ext._peripheral._essential;
-  for (const [portId, type] of [[0, 0x30], [1, 0x31]]) {
-    device.emitLWP3([7, 0, 0x04, portId, 0x01, type, 0]);
-    await tick();
-    await acknowledgeEssentialApos(state, portId);
-    device.emitLWP3([6, 0, 0x45, portId, 0, 0]);
-    await tick();
-  }
-  const pollA = essential._sensorPollStates.A;
-  const pollB = essential._sensorPollStates.B;
-  assert.equal(pollA.currentPollIntervalMs, 200, "idle interval is 200 ms");
-  ext.getPosition({PORT: "A"});
-  ext.getPosition({PORT: "B"});
-  assert.equal(pollA.currentPollIntervalMs, 25, "an active reporter restores the 25 ms target");
-  const now = essential._monotonicNow();
-  for (const poll of [pollA, pollB]) {
-    poll.lastSampleMonotonicAt = now - 110;
-    poll.nextDueAt = now;
-  }
-  const readsBefore = device.writes.filter(message => message[2] === 0x21).length;
-  essential._runSensorPollScheduler();
-  await tick();
-  if (!pollA.pending) {
-    clock.advance(34);
-    await tick();
-  }
-  assert.ok(pollA.pending, "round-robin begins with A");
-  essential._runSensorPollScheduler();
-  assert.equal(pollA.pollsSent, 1, "the same port never has two reads in flight");
-  clock.advance(25);
-  await tick();
-  assert.ok(pollB.pending, "the second stale port gets the next global slot");
-  assert.equal(device.writes.filter(message => message[2] === 0x21).length, readsBefore + 2);
-  assert.ok(pollA.pollsSent <= 1 && pollB.pollsSent <= 1);
-
-  for (const poll of [pollA, pollB]) {
-    if (poll.pending?.timeout) clock.clearTimeout(poll.pending.timeout);
-    poll.pending = null;
-  }
-  if (essential._sensorPollTimer) clock.clearTimeout(essential._sensorPollTimer);
-  essential._sensorPollTimer = null;
-  pollA.activeUntil = essential._monotonicNow() + 1000;
-  for (const [expectedState, expectedInterval] of [
-    ["NORMAL", 50], ["DEGRADED", 50], ["BACKOFF", 100], ["RECOVERY", 200]
-  ]) {
-    essential._sendSensorPoll(pollA);
-    await tick();
-    const pendingTimeoutId = pollA.pending?.timeout;
-    assert.ok(Number.isInteger(pendingTimeoutId), "poll has a bounded response timeout");
-    const timeout = clock._tasks.get(pendingTimeoutId);
-    assert.ok(timeout, "poll timeout is registered with the fake clock");
-    timeout.callback();
-    clock.clearTimeout(pendingTimeoutId);
-    assert.equal(pollA.communicationState, expectedState);
-    assert.equal(pollA.currentPollIntervalMs, expectedInterval);
-    pollA.nextDueAt = essential._monotonicNow();
-  }
-  for (const expectedInterval of [100, 50, 25]) {
-    pollA.stableSince = essential._monotonicNow() - 5001;
-    device.emitLWP3([6, 0, 0x45, 0, 1, 0]);
-    await tick();
-    assert.equal(pollA.currentPollIntervalMs, expectedInterval);
-  }
-  assert.equal(pollA.communicationState, "NORMAL");
-  const telemetry = JSON.parse(ext.getCommunicationDiagnostics()).portSensors.A.sensorTelemetry;
-  assert.equal(telemetry.communicationState, "NORMAL");
-  assert.equal(telemetry.samplesReceived >= 2, true);
-});
-
-test("Essential queued sensor reads do not start the sample timeout before GATT write completion", async () => {
-  const state = setup({hubKind: "essential"});
-  await connectEssential(state);
-  const {device, ext} = state;
-  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
-  await tick();
-  await acknowledgeEssentialApos(state, 0);
-  device.emitLWP3([6, 0, 0x45, 0, 0, 0]);
-  await tick();
-
-  const essential = ext._peripheral._essential;
-  const poll = essential._sensorPollStates.A;
-  let signalBlockedWrite;
-  let releaseBlockedWrite;
-  const blockedWriteStarted = new Promise(resolve => {
-    signalBlockedWrite = resolve;
-  });
-  const blockedWrite = new Promise(resolve => {
-    releaseBlockedWrite = resolve;
-  });
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  let blockFirstWrite = true;
-  device.rx.writeValueWithoutResponse = async packet => {
-    if (blockFirstWrite) {
-      blockFirstWrite = false;
-      signalBlockedWrite();
-      await blockedWrite;
-    }
-    await originalWrite(packet);
-  };
-
-  const blocker = essential._send([5, 0, 0x21, 1, 0], {priority: 100});
-  await blockedWriteStarted;
-  const queuedPoll = essential._sendSensorPoll(poll);
-  await tick();
-  assert.equal(poll.pending.state, "QUEUED");
-  assert.equal(poll.pending.timeout, null, "queue wait has no sample timeout");
-  assert.equal(poll.noSampleCount, 0);
-
-  await new Promise(resolve => setTimeout(resolve, 275));
-  releaseBlockedWrite();
-  await Promise.all([blocker, queuedPoll]);
-  assert.equal(poll.pending, null);
-  assert.equal(poll.state, "EXPIRED");
-  assert.equal(poll.queuedExpirations, 1);
-  assert.equal(poll.noSampleCount, 0, "queue expiry is not a missing sample");
-  assert.equal(poll.communicationState, "NORMAL");
-});
-
-test("Essential detachment cancels a queued sensor read before its GATT write", async () => {
-  const state = setup({hubKind: "essential"});
-  await connectEssential(state);
-  const {device, ext} = state;
-  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x30, 0]);
-  await tick();
-  await acknowledgeEssentialApos(state, 0);
-  device.emitLWP3([6, 0, 0x45, 0, 0, 0]);
-  await tick();
-  const essential = ext._peripheral._essential;
-  const poll = essential._sensorPollStates.A;
-  if (essential._sensorPollTimer) state.clock.clearTimeout(essential._sensorPollTimer);
-  essential._sensorPollTimer = null;
-  poll.nextDueAt = Infinity;
-
-  let releaseBlockedWrite;
-  let signalBlockedWrite;
-  const blockedWriteStarted = new Promise(resolve => { signalBlockedWrite = resolve; });
-  const blockedWriteGate = new Promise(resolve => { releaseBlockedWrite = resolve; });
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  const baselineWrites = device.writes.length;
-  let blockNextWrite = true;
-  device.rx.writeValueWithoutResponse = async packet => {
-    if (blockNextWrite) {
-      blockNextWrite = false;
-      signalBlockedWrite();
-      await blockedWriteGate;
-    }
-    await originalWrite(packet);
-  };
-
-  const blocker = essential._send([5, 0, 0x22, 1, 0x80], {priority: 100});
-  await blockedWriteStarted;
-  const queuedPoll = essential._sendSensorPoll(poll);
-  await tick();
-  const queuedRequest = poll.pending;
-  assert.equal(queuedRequest.state, "QUEUED");
+  assert.equal(valueReadCount(), 0, "ten minutes of steady-state operation sends no periodic value reads");
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, modeSetupCount,
+    "Scratch and UI activity do not periodically switch sensor modes");
   device.emitLWP3([5, 0, 0x04, 0, 0x00]);
   await tick();
-  assert.equal(queuedRequest.state, "CANCELLED");
-  assert.equal(essential._sensorPollStates.A, undefined, "detached port state is removed");
-  releaseBlockedWrite();
-  await Promise.all([blocker, queuedPoll]);
-  const staleReads = device.writes.slice(baselineWrites)
-    .map(message => Uint8Array.from(message))
-    .filter(message => message[2] === 0x21 && message[3] === 0);
-  assert.equal(staleReads.length, 0, "the cancelled queued request never reaches the GATT characteristic");
+  assert.equal(ext.getPosition({PORT: "A"}), "", "detach invalidates the shared sample");
 });
 
 test("Essential distance mode switches validate DISTL/DISTS and publish only fresh in-range samples", async () => {
@@ -6819,84 +6639,77 @@ test("Essential distance rollback stops when the original sensor is replaced", a
   assert.equal(ext._peripheral._essential._devices.B.requestedDistanceMode, 0);
 });
 
-test("Essential RGB I mode decodes exact RAW values and normalizes getRawColor255", async () => {
+test("Essential Combined Mode streams color, reflection, and exact RGB I data to one shared cache", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
-  const {device, ext, clock} = state;
+  const {device, ext} = state;
   const portId = 0;
   device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
   await tick();
+  emitEssentialColorPortInformation(state, portId, [0x0063]);
   emitEssentialColorModeMetadata(state, portId, 0);
   emitEssentialColorModeMetadata(state, portId, 1);
+  emitEssentialColorModeMetadata(state, portId, 5);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === portId && message[4] === 0x02
+  ), "Combined Mode lock setup");
+  device.emitLWP3([7, 0, 0x48, portId, 0, 0, 0]);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x41 && message[3] === portId && message[4] === 0
-  ), "COLOR default mode setup");
-  await acknowledgeEssentialColorMode(state, portId, 0);
-
-  assert.equal(ext.getColor({PORT: "A"}), "", "COLOR reporter starts the default mode");
-  assert.equal(device.writes.some(message => message[2] === 0x41 && message[3] === portId && message[4] === 5), false,
-    "COLOR-only demand remains in mode 0");
-  device.emitLWP3([5, 0, 0x45, portId, 9]);
-  await tick();
-  assert.equal(ext.getColor({PORT: "A"}), 9);
-  state.ext._peripheral._essential._sensorEdges.clear();
-
-  ext.getRawColor255({PORT: "A", CHANNEL: "red"});
-  clock.advance(200);
-  await waitUntil(() => device.writes.filter(message =>
-    message[2] === 0x22 && message[3] === portId && message[4] === 5 && message[5] === 0x80
-  ).length === 1, "RGB I VALUE FORMAT query");
-  emitEssentialColorModeMetadata(state, portId, 5);
-  await tick();
-  clock.advance(200);
+  ), "COLOR mode registered as part of Combined Mode");
+  for (const mode of [0, 1, 5]) {
+    await acknowledgeEssentialColorMode(state, portId, mode);
+    if (mode !== 5) {
+      const nextMode = [0, 1, 5][[0, 1, 5].indexOf(mode) + 1];
+      await waitUntil(() => device.writes.some(message =>
+        message[2] === 0x41 && message[3] === portId && message[4] === nextMode
+      ), `mode ${nextMode} registered`);
+    }
+  }
   await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x41 && message[3] === portId && message[4] === 5
-  ), "RGB I mode setup");
-  await acknowledgeEssentialColorMode(state, portId, 5);
+    message[2] === 0x42 && message[3] === portId && message[4] === 0x01
+  ), "Combined Mode entries sent");
+  const combinedSetup = device.writes.filter(message =>
+    message[2] === 0x42 && message[3] === portId && message[4] === 0x01
+  ).at(-1);
+  assert.deepEqual(combinedSetup.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === portId && message[4] === 0x04
+  ), "Combined Mode unlock sent");
+  device.emitLWP3([7, 0, 0x48, portId, 0x00, 0x3f, 0x00]);
   await tick();
   const essential = ext._peripheral._essential;
-  const colorValueWrites = device.writes.filter(message => message[2] === 0x41 && message[3] === portId && message[4] === 0);
-  const rgbValueWrites = device.writes.filter(message => message[2] === 0x41 && message[3] === portId && message[4] === 5);
-  assert.equal(essential._devices.A.colorModes.activeMode, 5);
-  assert.equal(essential._devices.A.colorModes.switching, false);
-  assert.ok(rgbValueWrites.length >= 1);
-  assert.ok(colorValueWrites.length >= 1);
+  assert.equal(essential._devices.A.colorModes.combinedStatus, "ready", JSON.stringify({
+    state: essential._devices.A.colorModes,
+    writes: device.writes.filter(message => message[2] === 0x41 || message[2] === 0x42),
+    errors: essential._recentErrors,
+  }));
 
-  // Wrong-size 0x45 values must not be accepted as RGB I data.
-  device.emitLWP3([11, 0, 0x45, portId, 0, 0, 0, 0, 0, 0, 0]);
+  // Combined values carry COLOR (mode 0), REFLT (mode 1), then four signed
+  // 16-bit RGB I data sets (mode 5) according to the advertised bit mask.
+  device.emitLWP3([16, 0, 0x46, portId, 0x3f, 0, 9, 65, 0, 0, 0, 2, 0xff, 3, 0, 4]);
   await tick();
-  assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), "");
-  const rawBytes = Buffer.alloc(8);
-  [0, 512, 1023, 1024].forEach((value, index) => rawBytes.writeInt16LE(value, index * 2));
-  device.emitLWP3([12, 0, 0x45, portId, ...rawBytes]);
-  await tick();
+  assert.equal(essential._portValues.A.color, 9);
+  assert.equal(essential._portValues.A.reflection, 65);
   assert.equal(essential._portValues.A.red, 0);
   assert.equal(essential._portValues.A.green, 512);
   assert.equal(essential._portValues.A.blue, 1023);
   assert.equal(essential._portValues.A.intensity, 1024);
+  assert.equal(ext.getColor({PORT: "A"}), 9);
+  assert.equal(ext.getReflection({PORT: "A"}), 65);
   assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), 0);
   assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "green"}), 128);
   assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "blue"}), 255);
-  assert.equal(ext.getColor({PORT: "A"}), "",
-    "fresh RAW samples do not make the previous COLOR value look current");
-  assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "green"}), 128,
-    "a later RAW reporter does not start a concurrent mode request");
-  assert.equal(rgbValueWrites.length, 1, "RAW demand holds mode 5 instead of resending setup");
-
+  const subscriptionWrites = device.writes.filter(message => message[2] === 0x41).length;
+  const valueReadRequests = device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length;
   ext.getColor({PORT: "A"});
-  clock.advance(200);
-  await waitUntil(() => device.writes.filter(message =>
-    message[2] === 0x41 && message[3] === portId && message[4] === 0
-  ).length > colorValueWrites.length, "COLOR mode restored after dual demand");
-  await acknowledgeEssentialColorMode(state, portId, 0);
+  ext.getReflection({PORT: "A"});
+  ext.getRawColor255({PORT: "A", CHANNEL: "green"});
   await tick();
-  device.emitLWP3([5, 0, 0x45, portId, 0]);
-  await tick();
-  assert.equal(essential._portValues.A.color, 0);
-  assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), "",
-    "fresh COLOR samples do not make the previous RAW value look current");
-  assert.equal(essential._sensorEdges.has("color:A:8"), false,
-    "the first COLOR sample after returning from RGB I is only a new baseline");
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, subscriptionWrites,
+    "reporters consume shared notifications without switching modes");
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, valueReadRequests,
+    "reporters never request periodic measurements");
 });
 
 test("Essential color values reject invalid IDs and share numeric color matching", async () => {
@@ -6993,7 +6806,7 @@ test("Essential COLOR request, metadata, wire IDs, UI values, and Scratch matchi
   assert.deepEqual(modeDiagnostics.inputFormat, {
     mode: 0,
     delta: 1,
-    notificationEnabled: false,
+    notificationEnabled: true,
     status: "acknowledged",
     requestedAt: modeDiagnostics.inputFormat.requestedAt,
     acknowledgedAt: modeDiagnostics.inputFormat.acknowledgedAt,
@@ -7027,12 +6840,12 @@ test("Essential COLOR request, metadata, wire IDs, UI values, and Scratch matchi
   const setupFrame = diagnostics.colorSensorProtocolFrames.find(frame =>
     frame.direction === "tx" && frame.messageType === 0x41 && frame.frameHex[8] === "0"
   );
-  assert.equal(setupFrame.frameHex, "0a004100000100000000",
-    "0x41 configures COLOR mode 0 with unit delta and polling, not notifications");
+  assert.equal(setupFrame.frameHex, "0a004100000100000001",
+    "0x41 configures COLOR mode 0 for spontaneous notifications with unit delta");
   const setupAck = diagnostics.colorSensorProtocolFrames.find(frame =>
     frame.direction === "rx" && frame.messageType === 0x47 && frame.frameHex[8] === "0"
   );
-  assert.equal(setupAck.frameHex, "0a004700000100000000",
+  assert.equal(setupAck.frameHex, "0a004700000100000001",
     "0x47 acknowledges the requested COLOR mode and delta");
   const valueFrames = diagnostics.colorSensorProtocolFrames.filter(frame =>
     frame.direction === "rx" && frame.messageType === 0x45
@@ -7072,10 +6885,10 @@ test("Essential COLOR rejects in-range samples when VALUE FORMAT metadata identi
   assert.equal(Number.isFinite(essential._portValues.A.colorReceivedAt), false);
 });
 
-test("Essential UI-only polling stays visible for ten minutes and expires after a real outage", async () => {
+test("Essential spontaneous values stay visible through ten minutes of stationary UI rendering", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
-  const {clock, context, device, ext} = state;
+  const {clock, context, device, ext, runtime} = state;
   device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
   device.emitLWP3([7, 0, 0x04, 1, 0x01, 0x30, 0]);
   await tick();
@@ -7083,187 +6896,61 @@ test("Essential UI-only polling stays visible for ten minutes and expires after 
   emitEssentialColorModeMetadata(state, 0, 1);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x41 && message[3] === 0 && message[4] === 0
-  ), "COLOR input format request");
+  ), "COLOR notification setup");
   await acknowledgeEssentialColorMode(state, 0, 0);
   await acknowledgeEssentialApos(state, 1);
-
+  device.emitLWP3([5, 0, 0x45, 0, 0]);
+  device.emitLWP3([6, 0, 0x45, 1, 25, 0]);
+  await tick();
   const wallOffset = Date.now() - clock._now;
   context.Date = class AdvancingDate extends Date {
-    constructor(...args) {
-      super(...(args.length ? args : [wallOffset + clock._now]));
-    }
-    static now() {
-      return wallOffset + clock._now;
-    }
+    constructor(...args) { super(...(args.length ? args : [wallOffset + clock._now])); }
+    static now() { return wallOffset + clock._now; }
   };
-  const displayDemands = {
-    A: {type: "color", measurement: "color"},
-    B: {type: "motor", measurement: "angle"},
-  };
-  await ext._peripheral.setDisplayDemands(displayDemands);
-  const essential = ext._peripheral._essential;
-  const startedAt = clock._now;
-  const readCounts = {0: 0, 1: 0};
-  const readTimes = {0: [], 1: []};
-  let responderEnabled = true;
-  const write = device.rx.writeValueWithoutResponse.bind(device.rx);
-  device.rx.writeValueWithoutResponse = async packet => {
-    await write(packet);
-    const message = Array.from(packet);
-    if (message[2] !== 0x21 || message[4] !== 0) return;
-    const portId = message[3];
-    if (!(portId in readCounts)) return;
-    const attempt = ++readCounts[portId];
-    readTimes[portId].push(clock._now);
-    if (!responderEnabled || attempt % 137 === 0) return;
-    const delay = attempt % 53 === 0 ? 100 : attempt % 17 === 0 ? 32 : 5;
-    const elapsed = clock._now - startedAt;
-    clock.setTimeout(() => {
-      if (!responderEnabled) return;
-      if (portId === 0 && essential._portModes.A === 0) {
-        // The sensor holds a stable value for five minutes, then detects red.
-        const color = elapsed < 300_000 ? 255 : 9;
-        device.emitLWP3([5, 0, 0x45, 0, color]);
-      } else if (portId === 1 && essential._portModes.B === 3) {
-        // Simulate motion, a stopped interval, and a later stable position.
-        const degrees = elapsed < 120_000
-          ? Math.floor(elapsed / 1000) % 360
-          : elapsed < 240_000
-            ? 120
-            : elapsed < 300_000
-              ? 120 - Math.floor((elapsed - 240_000) / 1000)
-              : -45;
-        device.emitLWP3([6, 0, 0x45, 1, degrees & 0xff, (degrees >> 8) & 0xff]);
-      }
-    }, delay);
-  };
-
-  ext.getColor = () => { throw new Error("the Scratch color reporter must not be called"); };
-  ext.getPosition = () => { throw new Error("the Scratch position reporter must not be called"); };
+  const initialSetups = device.writes.filter(message => message[2] === 0x41).length;
+  runtime.emit("PROJECT_START");
+  await tick();
+  runtime.emit("PROJECT_STOP_ALL");
+  await tick();
+  const renderFrames = 6000;
   let colorVisibleFrames = 0;
   let angleVisibleFrames = 0;
-  let colorMissingFrames = 0;
-  let angleMissingFrames = 0;
-  let firstColorMissing = null;
-  let firstAngleMissing = null;
-  let observedColorChange = false;
-  let lastColor = null;
-  let lastAngle = null;
-  let lastColorSampleAt = null;
-  const colorSampleTimes = [];
-  const frameMs = 16;
-  const frameCount = 600_000 / frameMs;
-
-  for (let frame = 0; frame < frameCount; frame++) {
-    clock.advance(frameMs);
+  let changedColor = false;
+  let changedAngle = false;
+  for (let frame = 0; frame < renderFrames; frame++) {
+    clock.advance(100);
     await tick();
-    if (frame % 44 === 0) await ext._peripheral.setDisplayDemands(displayDemands);
-
-    const colorReading = essential.portValues.A;
-    const angleReading = essential.portValues.B;
-    if (Number.isFinite(colorReading?.colorReceivedAt)) {
-      if (colorReading.colorReceivedAt !== lastColorSampleAt) {
-        colorSampleTimes.push(clock._now);
-        lastColorSampleAt = colorReading.colorReceivedAt;
-      }
-      const visible = isSpikeSensorSampleUsable(getSpikeSensorFreshness(
-        colorReading.colorReceivedAt, wallOffset + clock._now, "display"
-      ));
-      if (visible) colorVisibleFrames++;
-      else {
-        colorMissingFrames++;
-        firstColorMissing ||= {
-          frame, age: wallOffset + clock._now - colorReading.colorReceivedAt,
-          poll: Object.fromEntries(["state", "pollsSent", "samplesReceived", "noSampleCount", "nextDueAt", "currentPollIntervalMs", "communicationState", "displayDemandUntil", "lastSampleMonotonicAt"]
-            .map(key => [key, essential._sensorPollStates.A[key]])),
-          reads: readCounts[0],
-          recentReadTimes: readTimes[0].slice(-6),
-          recentSampleTimes: colorSampleTimes.slice(-6),
-          colorMode: essential._devices.A.colorModes?.activeMode,
-          mode: essential._portModes.A,
-        };
-      }
-      if (lastColor !== null && colorReading.color !== lastColor) observedColorChange = true;
-      lastColor = colorReading.color;
-    }
-    if (Number.isFinite(angleReading?.absolutePositionReceivedAt)) {
-      const visible = isSpikeSensorSampleUsable(getSpikeSensorFreshness(
-        angleReading.absolutePositionReceivedAt, wallOffset + clock._now, "display"
-      ));
-      if (visible) angleVisibleFrames++;
-      else {
-        angleMissingFrames++;
-        firstAngleMissing ||= {frame, age: wallOffset + clock._now - angleReading.absolutePositionReceivedAt};
-      }
-      lastAngle = angleReading.absolutePosition;
+    const colorReading = ext._peripheral.portValues.A;
+    const motorReading = ext._peripheral.portValues.B;
+    if (isSpikeSensorSampleUsable(getSpikeSensorFreshness(
+      colorReading.colorReceivedAt, wallOffset + clock._now, "essential-notification"))) colorVisibleFrames++;
+    if (isSpikeSensorSampleUsable(getSpikeSensorFreshness(
+      motorReading.absolutePositionReceivedAt, wallOffset + clock._now, "essential-notification"))) angleVisibleFrames++;
+    if (frame === 3000) {
+      device.emitLWP3([5, 0, 0x45, 0, 9]);
+      device.emitLWP3([6, 0, 0x45, 1, 45, 0]);
+      await tick();
+      changedColor = ext._peripheral.portValues.A.color === 9;
+      changedAngle = ext._peripheral.portValues.B.absolutePosition === 45;
     }
   }
-
-  await tick();
-  assert.equal(clock._now - startedAt, 600_000, "the virtual run covers ten minutes");
-  assert.ok(readCounts[0] > 4000 && readCounts[1] > 4000,
-    "the fake hub answered over 4,000 actual 0x21 value-read requests per port");
-  assert.ok(colorVisibleFrames > 0 && angleVisibleFrames > 0,
-    "both UI-only measurements were visible during the run");
-  assert.equal(colorMissingFrames, 0,
-    `normal display updates, bounded delays, and isolated read failures never hid a received color; first=${JSON.stringify(firstColorMissing)}`);
-  assert.equal(angleMissingFrames, 0,
-    `normal display updates, bounded delays, and isolated read failures never hid a received angle; first=${JSON.stringify(firstAngleMissing)}`);
-  assert.equal(observedColorChange, true, "the UI-only color value follows the sensor change");
-  assert.equal(lastAngle, -45, "the UI-only angle follows the final stopped position");
-  assert.equal(essential._sensorPollStates.A.activeUntil, 0,
-    "no Scratch measurement reporter was used during the run");
-  assert.equal(essential._sensorPollStates.B.activeUntil, 0,
-    "the UI-only motor demand did not become a Scratch demand");
-
+  assert.equal(clock._now - 1000, 600000, "the test covers ten virtual minutes");
+  assert.ok(colorVisibleFrames === renderFrames && angleVisibleFrames === renderFrames,
+    "unchanged delta streams remain visible on every UI render frame");
+  assert.equal(changedColor, true, "the next color notification updates the shared cache");
+  assert.equal(changedAngle, true, "the next APOS notification updates the shared cache");
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, 0,
+    "no periodic LWP3 value-read request was sent");
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, initialSetups,
+    "UI rendering and Scratch remain independent of sensor subscription setup");
   const diagnostics = JSON.parse(ext.getCommunicationDiagnostics());
-  assert.equal(diagnostics.sensorScheduler.scratchTargetIntervalMs, 25);
-  assert.equal(diagnostics.sensorScheduler.displayTargetIntervalMs, 75);
-  assert.equal(diagnostics.sensorScheduler.idleTargetIntervalMs, 200);
-  assert.equal(diagnostics.portModeDiagnostics.A.displayDemand.reason, "visible");
-  const colorModeFormatRequest = diagnostics.portModeDiagnostics.A.modeRequests["0:128"];
-  assert.ok(Number.isFinite(colorModeFormatRequest.requestedAt));
-  assert.ok(Number.isFinite(colorModeFormatRequest.receivedAt),
-    "diagnostics retain when the VALUE FORMAT response arrived");
-  for (const port of ["A", "B"]) {
-    const effectiveHz = diagnostics.sensorScheduler.ports[port].effectiveHz;
-    assert.ok(effectiveHz >= 5 && effectiveHz <= 10,
-      `UI-only ${port} measurement stays within 5–10 Hz (actual ${effectiveHz})`);
-  }
-  assert.ok(diagnostics.recentProtocolFrames.some(frame => frame.messageType === 0x21 && frame.direction === "tx"));
-  assert.ok(diagnostics.recentProtocolFrames.some(frame => frame.messageType === 0x45 && frame.direction === "rx"));
-  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x22 && frame.direction === "tx"));
-  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x44 && frame.direction === "rx"));
-  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x41 && frame.direction === "tx"));
-  assert.ok(diagnostics.sensorModeProtocolFrames.some(frame => frame.messageType === 0x47 && frame.direction === "rx"));
-  assert.ok(diagnostics.sensorScheduler.ports.A.pollTimeouts > 0,
-    "diagnostics count read timeouts caused by deliberately dropped replies");
-  console.log(`10-minute UI-only polling: ${JSON.stringify({
-    simulatedMs: clock._now - startedAt,
-    actualReadRequests: readCounts,
-    effectiveHz: Object.fromEntries(["A", "B"].map(port => [
-      port, diagnostics.sensorScheduler.ports[port].effectiveHz,
-    ])),
-    displayFrames: {
-      color: {visible: colorVisibleFrames, missing: colorMissingFrames},
-      motorAngle: {visible: angleVisibleFrames, missing: angleMissingFrames},
-    },
-    injectedReadTimeouts: diagnostics.sensorScheduler.ports.A.pollTimeouts +
-      diagnostics.sensorScheduler.ports.B.pollTimeouts,
-  })}`);
-
-  responderEnabled = false;
-  clock.advance(1300);
+  assert.equal(diagnostics.sensorNotifications.periodicReadRequests, 0);
+  device.emitLWP3([5, 0, 0x04, 0, 0x00]);
   await tick();
-  assert.equal(isSpikeSensorSampleUsable(getSpikeSensorFreshness(
-    essential.portValues.A.colorReceivedAt, wallOffset + clock._now, "display"
-  )), false, "a real sustained outage eventually hides the old value");
-  const outageDiagnostics = JSON.parse(ext.getCommunicationDiagnostics());
-  assert.equal(outageDiagnostics.portModeDiagnostics.A.displayDemand.reason, "measurement-stale",
-    "the bundled diagnostics explain why the value was hidden");
+  assert.equal(ext.getColor({PORT: "A"}), "", "detach removes the cached value");
 });
 
-test("Essential RAW color remains pending until the requested mode-5 metadata is complete", async () => {
+test("Essential RAW color becomes available only after its verified mode-5 metadata", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext, clock} = state;
@@ -7271,8 +6958,6 @@ test("Essential RAW color remains pending until the requested mode-5 metadata is
   device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
   await tick();
   emitEssentialColorPortInformation(state, portId);
-  ext.getRawColor255({PORT: "A", CHANNEL: "red"});
-  clock.advance(200);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x22 && message[3] === portId && message[4] === 5 && message[5] === 0x80
   ), "RAW VALUE FORMAT request");
@@ -7299,10 +6984,6 @@ test("Essential RAW color remains pending until the requested mode-5 metadata is
   device.emitLWP3([14, 0, 0x44, portId, 5, 2, ...range]);
   device.emitLWP3([9, 0, 0x44, portId, 5, 4, ...Buffer.from("RAW")]);
   await tick();
-  assert.equal(ext._peripheral.portValues.A.rawColorStatus, "metadata-pending",
-    "the required MAPPING response has not arrived");
-  device.emitLWP3([8, 0, 0x44, portId, 5, 5, 0, 0]);
-  await tick();
   assert.equal(ext._peripheral.portValues.A.rawColorStatus, "available");
 });
 
@@ -7328,23 +7009,18 @@ test("Essential output feedback records bounded motor-command response timing", 
   assert.match(timing.timing, /includes BLE write queue/);
 });
 
-test("Essential BLE write queue prioritizes motor output and replaces queued sensor reads", async () => {
+test("Essential write queue prioritizes motor output without queuing sensor reads", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext} = state;
   const essential = ext._peripheral._essential;
   essential._devices.A = {type: "motor", attachmentId: "queue-test"};
-
   const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
   const writeOrder = [];
   let releaseFirstWrite;
   let signalFirstWrite;
-  const firstWriteStarted = new Promise(resolve => {
-    signalFirstWrite = resolve;
-  });
-  const firstWriteGate = new Promise(resolve => {
-    releaseFirstWrite = resolve;
-  });
+  const firstWriteStarted = new Promise(resolve => {signalFirstWrite = resolve;});
+  const firstWriteGate = new Promise(resolve => {releaseFirstWrite = resolve;});
   device.rx.writeValueWithoutResponse = async packet => {
     const bytes = Array.from(packet);
     writeOrder.push(bytes);
@@ -7354,29 +7030,24 @@ test("Essential BLE write queue prioritizes motor output and replaces queued sen
     }
     await originalWrite(packet);
   };
-
-  const activeRead = essential._send([5, 0, 0x21, 0, 0], {priority: 10});
+  const activeMetadata = essential._send([6, 0, 0x22, 0, 3, 0x80]);
   await firstWriteStarted;
-  const oldQueuedRead = essential._send([5, 0, 0x21, 1, 0], {
-    priority: 10,
-    coalesceKey: "lwp3-value-read-B",
-    expiresInMs: 1000,
+  const oldQueuedMetadata = essential._send([6, 0, 0x22, 1, 3, 0x80], {
+    priority: 10, coalesceKey: "metadata-B", expiresInMs: 1000,
   });
-  const replacedReadError = oldQueuedRead.then(() => null, error => error);
-  const currentQueuedRead = essential._send([5, 0, 0x21, 1, 0], {
-    priority: 10,
-    coalesceKey: "lwp3-value-read-B",
-    expiresInMs: 1000,
+  const replacedMetadataError = oldQueuedMetadata.then(() => null, error => error);
+  const currentQueuedMetadata = essential._send([6, 0, 0x22, 1, 3, 0x80], {
+    priority: 10, coalesceKey: "metadata-B", expiresInMs: 1000,
   });
   const motorStop = essential._output("A", 0x01, [0], false);
   releaseFirstWrite();
-  await Promise.all([activeRead, currentQueuedRead, motorStop]);
-
-  assert.equal((await replacedReadError).code, "ERR_BLE_WRITE_SUPERSEDED");
-  assert.deepEqual(writeOrder[0], [5, 0, 0x21, 0, 0]);
-  assert.equal(writeOrder[1][2], 0x81, "motor output overtakes queued reads");
-  assert.deepEqual(writeOrder[2], [5, 0, 0x21, 1, 0]);
-  assert.equal(writeOrder.length, 3, "superseded read was never transmitted");
+  await Promise.all([activeMetadata, currentQueuedMetadata, motorStop]);
+  assert.equal((await replacedMetadataError).code, "ERR_BLE_WRITE_SUPERSEDED");
+  assert.equal(writeOrder[0][2], 0x22);
+  assert.equal(writeOrder[1][2], 0x81, "motor output overtakes queued metadata work");
+  assert.equal(writeOrder[2][2], 0x22);
+  assert.equal(device.writes.some(message => message[2] === 0x21 && message[4] === 0), false,
+    "sensor value reads never enter the BLE write queue");
 });
 
 test("Essential matrix commands and value notifications use its 3x3 device", async () => {
@@ -7584,14 +7255,13 @@ test("Essential relative angle moves use fresh cumulative POS in both directions
     [100, 250, 150, true],
     [250, 100, 150, false],
   ]) {
-    const readsBefore = positionReads();
     const commandsBefore = degreeCommands().length;
     const move = ext._peripheral.sendCommand(
       "scratch.motor_run_relative_position",
       {port: "A", position: target, speed: 50, stop_mode: "brake"}
     );
     await waitUntil(() => essential._relativePositionWaiters.A, "fresh POS waiter before relative move");
-    assert.ok(positionReads() > readsBefore, "relative move requests a current POS value");
+    assert.equal(positionReads(), 0, "relative move waits for spontaneous POS without a value read");
     rawPos(current);
     await waitUntil(() => degreeCommands().length === commandsBefore + 1, "relative 0x0B motor command");
     const packet = degreeCommands().at(-1);
@@ -7602,20 +7272,19 @@ test("Essential relative angle moves use fresh cumulative POS in both directions
 
     device.emitLWP3([5, 0, 0x82, 0, 0x01]);
     device.emitLWP3([5, 0, 0x82, 0, 0x02]);
-    const readsBeforeVerification = positionReads();
     await waitUntil(() => essential._relativePositionWaiters.A, "fresh POS waiter after movement");
-    assert.ok(positionReads() > readsBeforeVerification, "target verification requests a fresh POS value");
+    assert.equal(positionReads(), 0, "target verification uses the spontaneous POS stream");
     rawPos(target);
     await move;
   }
 
-  const readsBeforeZero = positionReads();
   const commandsBeforeZero = degreeCommands().length;
   const zeroMove = ext._peripheral.sendCommand(
     "scratch.motor_run_relative_position",
     {port: "A", position: 100, speed: 50, stop_mode: "brake"}
   );
-  await waitUntil(() => positionReads() > readsBeforeZero, "fresh POS poll for zero delta");
+  await waitUntil(() => essential._relativePositionWaiters.A, "fresh POS notification waiter for zero delta");
+  assert.equal(positionReads(), 0);
   rawPos(100);
   await zeroMove;
   assert.equal(degreeCommands().length, commandsBeforeZero, "zero delta sends no motor output");
@@ -7651,7 +7320,6 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
     [90, 270, "counterclockwise", 180, false],
   ]) {
     ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
-    const readsBefore = valueReads();
     const commandsBefore = degreeCommands().length;
     let settled = false;
     const move = ext.motorRunToPosition({
@@ -7661,7 +7329,7 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
       return value;
     });
     await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter before angle command");
-    assert.ok(valueReads() > readsBefore, "angle move requests a current APOS value");
+    assert.equal(valueReads(), 0, "angle move waits for spontaneous APOS without a value read");
     await tick();
     assert.equal(degreeCommands().length, commandsBefore, "cached APOS is not used");
     rawApos(start);
@@ -7676,21 +7344,20 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
     assert.equal(settled, false, "in-progress feedback does not resolve the block");
     device.emitLWP3([5, 0, 0x82, 0, 0x02]);
     await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter after completion");
-    assert.ok(valueReads() > readsBefore + 1, "angle move requests target verification");
+    assert.equal(valueReads(), 0, "target verification uses the spontaneous APOS stream");
     assert.equal(settled, false, "completion feedback still requires target verification");
     rawApos(target);
     await move;
     assert.equal(settled, true);
   }
 
-  const readsBeforeZero = valueReads();
   const commandsBeforeZero = degreeCommands().length;
   ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
   const zeroMove = ext.motorRunToPosition({
     PORT: "A", POSITION: 0, PATH: "shortest", SPEED: 40
   });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter for zero delta");
-  assert.ok(valueReads() > readsBeforeZero);
+  assert.equal(valueReads(), 0);
   rawApos(0);
   await zeroMove;
   assert.equal(degreeCommands().length, commandsBeforeZero, "zero delta sends no motor output");
@@ -7723,20 +7390,20 @@ test("Essential serializes same-port angle moves and ignores stale completion fe
     PORT: "A", POSITION: 30, PATH: "shortest", SPEED: 40
   });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "first move requests a fresh APOS");
-  assert.ok(aposReads() > readsBeforeMoves);
+  assert.equal(aposReads(), 0, "moves consume the shared APOS notification stream");
   rawApos(10);
   await waitUntil(() => degreeCommands().length === 1, "first output command");
   await tick();
-  assert.equal(aposReads(), readsBeforeMoves + 1, "second move waits for the first to complete");
+  assert.equal(aposReads(), 0, "second move waits for the first to complete using shared notifications");
 
   device.emitLWP3([5, 0, 0x82, 0, 0x01]);
   device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "first move requests target verification");
-  assert.ok(aposReads() > readsBeforeMoves + 1);
+  assert.equal(aposReads(), 0);
   rawApos(20);
   ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "second move requests its own fresh APOS");
-  assert.ok(aposReads() > readsBeforeMoves + 2);
+  assert.equal(aposReads(), 0);
   rawApos(20);
   await waitUntil(() => degreeCommands().length === 2, "second output command");
   let secondSettled = false;
@@ -7751,7 +7418,7 @@ test("Essential serializes same-port angle moves and ignores stale completion fe
   // Include unrelated port B and combined completed+idle bits in one report.
   device.emitLWP3([7, 0, 0x82, 1, 0x0a, 0, 0x0b]);
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "second move requests target verification");
-  assert.ok(aposReads() > readsBeforeMoves + 3);
+  assert.equal(aposReads(), 0);
   rawApos(30);
   await Promise.all([first, second]);
   assert.equal(degreeCommands().length, 2, "each requested position sends one output");
@@ -7775,13 +7442,11 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
   const degreeCommands = () => device.writes.filter(message =>
     message[2] === 0x81 && message[5] === 0x0b
   );
-  const readsBeforeDiscard = aposReads();
-
   const discarded = ext.motorRunToPosition({
     PORT: "A", POSITION: 90, PATH: "shortest", SPEED: 40
   });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "discard test reads APOS");
-  assert.ok(aposReads() > readsBeforeDiscard);
+  assert.equal(aposReads(), 0);
   rawApos(0);
   await waitUntil(() => degreeCommands().length === 1, "discard test sends one output");
   device.emitLWP3([5, 0, 0x82, 0, 0x04]);
@@ -7796,7 +7461,7 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     PORT: "A", POSITION: 90, PATH: "shortest", SPEED: 40
   });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "missing APOS request");
-  assert.ok(aposReads() > readsBeforeDiscard + 1);
+  assert.equal(aposReads(), 0);
   state.clock.advance(1000);
   await assert.rejects(noApos, error => error.code === "ERR_APOS_READ_TIMEOUT");
   assert.equal(degreeCommands().length, 1, "missing APOS sends no output");
@@ -7809,7 +7474,7 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     error => ({error})
   );
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "stop test APOS request");
-  assert.ok(aposReads() > readsBeforeDiscard + 2);
+  assert.equal(aposReads(), 0);
   rawApos(0);
   await waitUntil(() => degreeCommands().length === 2, "stop test output command");
   device.emitLWP3([5, 0, 0x82, 0, 0x01]);
@@ -7827,7 +7492,7 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
   let resumedSettled = false;
   resumed.then(() => { resumedSettled = true; });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "new move APOS request");
-  assert.ok(aposReads() > readsBeforeDiscard + 3);
+  assert.equal(aposReads(), 0);
   rawApos(0);
   await waitUntil(() => degreeCommands().length === 3, "new move output command");
   device.emitLWP3([5, 0, 0x82, 0, 0x02]);
@@ -7839,7 +7504,7 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     () => ext._peripheral._essential._absolutePositionWaiters.A,
     "resumed move verification APOS waiter"
   );
-  assert.ok(aposReads() > readsBeforeDiscard + 4);
+  assert.equal(aposReads(), 0);
   rawApos(90);
   await resumed;
 
@@ -7848,7 +7513,7 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     PORT: "A", POSITION: 180, PATH: "shortest", SPEED: 40
   });
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "disconnect test waits for fresh APOS");
-  assert.ok(aposReads() > readsBeforeDiscard + 5);
+  assert.equal(aposReads(), 0);
   device.gatt.disconnect();
   await assert.rejects(
     disconnected,
@@ -8162,98 +7827,32 @@ test("invalid Prime port strings do not silently select a real motor port", asyn
   assert.equal(fakeHub.actions.length, actionsBefore);
 });
 
-test("Essential RAW mode rejection rolls back to the acknowledged COLOR mode", async () => {
-  const state = setup({ hubKind: "essential" });
+test("Essential color reporters never switch a single-mode notification stream", async () => {
+  const state = setup({hubKind: "essential"});
   await connectEssential(state);
-  const { device, ext } = state;
-  const portId = 0;
-
-  // Synthetic LWP3 attach and mode metadata vectors following the published
-  // HubAttachedIO, PortModeInformation, and PortInputFormat layouts.
-  device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
+  const {device, ext, clock} = state;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
   await tick();
-  emitEssentialColorModeMetadata(state, portId, 0);
-  emitEssentialColorModeMetadata(state, portId, 1);
+  emitEssentialColorModeMetadata(state, 0, 0);
+  emitEssentialColorModeMetadata(state, 0, 1);
+  emitEssentialColorModeMetadata(state, 0, 5);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ), "COLOR notification setup");
+  await acknowledgeEssentialColorMode(state, 0, 0);
+  device.emitLWP3([5, 0, 0x45, 0, 9]);
   await tick();
-  await waitUntil(
-    () =>
-      device.writes.some(
-        (message) =>
-          message[2] === 0x41 &&
-          message[3] === portId &&
-          message[4] === 0
-      ),
-    "default COLOR mode setup"
-  );
-  await acknowledgeEssentialColorMode(state, portId, 0);
-
-  const essential = ext._peripheral._essential;
-  const colorModes = essential._devices.A.colorModes;
-  assert.equal(colorModes.activeMode, 0);
-  const failedSwitch = essential._requestColorSensorMode("A", 5);
-  const failedSwitchOutcome = failedSwitch.then(() => null, error => error);
-  await waitUntil(
-    () => device.writes.some(message =>
-      message[2] === 0x22 && message[3] === portId &&
-      message[4] === 5 && message[5] === 0x80
-    ),
-    "RGB I metadata query for explicit mode switch"
-  );
-  emitEssentialColorModeMetadata(state, portId, 5);
+  const setupCount = device.writes.filter(message => message[2] === 0x41).length;
+  assert.equal(ext.getColor({PORT: "A"}), 9);
+  assert.equal(ext.isColor({PORT: "A", COLOR: "red"}), true);
+  assert.equal(ext.getReflection({PORT: "A"}), "", "unconfigured REFLT is unavailable");
+  assert.equal(ext.getRawColor255({PORT: "A", CHANNEL: "red"}), "",
+    "unconfigured RGB is unavailable");
+  clock.advance(10000);
   await tick();
-  const initialColorSetupCount = device.writes.filter(
-    (message) =>
-      message[2] === 0x41 && message[3] === portId && message[4] === 0
-  ).length;
-  await waitUntil(
-    () =>
-      device.writes.some(
-        (message) =>
-          message[2] === 0x41 &&
-          message[3] === portId &&
-          message[4] === 5
-      ),
-    "RAW mode setup"
-  );
-  const rawSetup = device.writes
-    .filter(
-      (message) =>
-        message[2] === 0x41 && message[3] === portId && message[4] === 5
-    )
-    .at(-1);
-  // Mismatched delta is a synthetic negative acknowledgement.
-  device.emitLWP3([
-    10,
-    0,
-    0x47,
-    portId,
-    rawSetup[4],
-    rawSetup[5] + 1,
-    rawSetup[6],
-    rawSetup[7],
-    rawSetup[8],
-    rawSetup[9],
-  ]);
-  await waitUntil(
-    () =>
-      device.writes.filter(
-        (message) =>
-          message[2] === 0x41 &&
-          message[3] === portId &&
-          message[4] === 0
-      ).length > initialColorSetupCount,
-    "rollback to the previously acknowledged COLOR mode"
-  );
-  await acknowledgeEssentialColorMode(state, portId, 0);
-  const switchError = await failedSwitchOutcome;
-  assert.match(switchError.message, /LWP3 rejected mode 5/);
-
-  assert.equal(colorModes.activeMode, 0);
-  assert.equal(colorModes.requestedMode, 0);
-  assert.equal(essential._portModes.A, 0);
-  assert.equal(essential._inputFormats.A.status, "acknowledged");
-  assert.equal(essential.portValues.A.rawColorReceivedAt ?? null, null);
-  assert.equal(essential.portValues.A.colorMode, 0);
+  assert.equal(device.writes.filter(message => message[2] === 0x41).length, setupCount,
+    "reporters do not trigger periodic mode switching or retries");
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, 0);
 });
 
 test("Essential motor detach invalidates angle work before a replacement can run", async () => {
