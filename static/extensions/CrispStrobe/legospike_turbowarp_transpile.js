@@ -2120,9 +2120,11 @@
     // These are LWP3 DeviceType IDs. Keep classification, labels, and input
     // modes together so a known motor cannot be decoded differently by the
     // attach, read, and output paths.
-    PORT_VALUE_DELTA: 1,
-    APOS_DELTA: 15,
-    DISTANCE_DELTA: 10,
+    // LWP3 defines Delta=0 as reporting every available sample. Sensor values
+    // are shared by Scratch and the UI; the host does not poll for samples.
+    PORT_VALUE_DELTA: 0,
+    APOS_DELTA: 0,
+    DISTANCE_DELTA: 0,
     MODE_NAME: 0x00,
     MODE_RAW_RANGE: 0x01,
     MODE_PCT_RANGE: 0x02,
@@ -2147,9 +2149,9 @@
   ]);
   const LWP3_DIAGNOSTIC_FRAME_LIMIT = 64;
   const LWP3_COLOR_SENSOR_FRAME_LIMIT = 512;
-  const LWP3_POSITION_CACHE_MAX_AGE_MS = 120;
   const SPIKE3_DEVICE_NOTIFICATION_FRESH_MS = 500;
   const SPIKE3_CONTROLLER_SENSOR_FRESH_MS = 1500;
+  const SPIKE3_DEVICE_NOTIFICATION_INTERVAL_MS = 1;
   const LWP3_SENSOR_MODE_FRAME_LIMIT = 128;
 
   const LWP3_DEVICE_TYPES = Object.freeze({
@@ -2340,7 +2342,7 @@ except ImportError:
         os = None
 
 CONTROLLER_PROTOCOL = "brickwright-spike-controller"
-CONTROLLER_VERSION = 3
+CONTROLLER_VERSION = 4
 MAX_QUEUE = 32
 MAX_VELOCITY = 1110
 HEARTBEAT_TIMEOUT_MS = 3000
@@ -2362,6 +2364,10 @@ _active_motor_ports = set()
 _pair_configured = False
 _pair_active = False
 _reflection_ports = set()
+_reflection_sequence = 0
+_reflection_last_values = {}
+_reflection_last_errors = {}
+_reflection_last_heartbeat = None
 _active = False
 _emergency_stopped = False
 _last_heartbeat = None
@@ -2512,13 +2518,14 @@ def _receive(data):
 async def _dispatch(command):
     global _active, _last_heartbeat, _text_job
     global _pair_configured, _pair_active, _active_motor_ports
+    global _reflection_last_values, _reflection_last_errors
     request_id = command.get("i")
     name = command.get("c")
     try:
         if name == "h":
             _active = True
             _last_heartbeat = time.ticks_ms()
-            _success(request_id, "bw-spike-3")
+            _success(request_id, "bw-spike-" + str(CONTROLLER_VERSION))
         elif name == "p":
             _last_heartbeat = time.ticks_ms()
             _active = True
@@ -2880,16 +2887,15 @@ async def _dispatch(command):
                 raise ValueError("unknown file operation")
         elif name == "R":
             ports = command.get("z")
-            if ports is not None:
-                if not isinstance(ports, list) or len(ports) > 6:
-                    raise ValueError("reflection port list must contain at most six ports")
-                if any(port_name not in PORTS for port_name in ports):
-                    raise ValueError("reflection port list contains an unknown port")
-                _reflection_ports.clear()
-                _reflection_ports.update(ports)
-                _success(request_id, {"state": "configured"})
-            else:
-                _success(request_id, _read_sensor_snapshot())
+            if not isinstance(ports, list) or len(ports) > 6:
+                raise ValueError("reflection port list must contain at most six ports")
+            if any(port_name not in PORTS for port_name in ports):
+                raise ValueError("reflection port list contains an unknown port")
+            _reflection_ports.clear()
+            _reflection_ports.update(ports)
+            _reflection_last_values = {}
+            _reflection_last_errors = {}
+            _success(request_id, {"state": "configured"})
         else:
             raise ValueError("unsupported command")
     except Exception as error:
@@ -3004,27 +3010,6 @@ def _read_sensor_snapshot():
         snapshot["hub_temperature"] = hub.temperature()
     except Exception:
         snapshot["hub_temperature"] = None
-    # Distance, color, RGB, and force records already arrive over BLE device
-    # notifications. Only reflection is absent from that protocol; the host
-    # configures color-sensor ports after seeing their BLE notification.
-    # Include the empty map as a topology update and report failed reads without
-    # pretending that a failed value is a fresh measurement.
-    port_sensors = {}
-    if color_sensor is not None:
-        for port_name in tuple(_reflection_ports):
-            try:
-                value = color_sensor.reflection(PORTS[port_name])
-                port_sensors[port_name] = {
-                    "reflection": value,
-                    "reflection_status": "received",
-                }
-            except Exception as error:
-                port_sensors[port_name] = {
-                    "reflection": None,
-                    "reflection_status": "read-error",
-                    "reflection_error": type(error).__name__,
-                }
-    snapshot["ports"] = port_sensors
     return snapshot
 
 
@@ -3032,19 +3017,14 @@ async def _sensor_worker():
     previous = None
     last_sent = None
     while True:
-        # Sensor reads are independent from motor/output execution. Reflection
-        # is a read-only request and remains available during an emergency stop.
-        if (_active and not _emergency_stopped) or _reflection_ports:
+        if _active and not _emergency_stopped:
             snapshot = _read_sensor_snapshot()
             encoded = json.dumps(snapshot)
             now = time.ticks_ms()
             heartbeat_due = (
                 last_sent is None or _ticks_diff(now, last_sent) >= 1000
             )
-            reflection_due = bool(_reflection_ports) and (
-                last_sent is None or _ticks_diff(now, last_sent) >= 250
-            )
-            if encoded != previous or heartbeat_due or reflection_due:
+            if encoded != previous or heartbeat_due:
                 _send({"e": "sensor", "v": snapshot})
                 previous = encoded
                 last_sent = now
@@ -3052,6 +3032,61 @@ async def _sensor_worker():
             previous = None
             last_sent = None
         await runloop.sleep_ms(250)
+
+
+async def _reflection_worker():
+    global _reflection_sequence, _reflection_last_heartbeat
+    port_order = ("A", "B", "C", "D", "E", "F")
+    while True:
+        ports = tuple(name for name in port_order if name in _reflection_ports)
+        for port_name in tuple(_reflection_last_values):
+            if port_name not in ports:
+                _reflection_last_values.pop(port_name, None)
+        for port_name in tuple(_reflection_last_errors):
+            if port_name not in ports:
+                _reflection_last_errors.pop(port_name, None)
+        if color_sensor is None or not ports:
+            await runloop.sleep_ms(50)
+            continue
+        cycle_started = time.ticks_ms()
+        samples = []
+        errors = []
+        for port_name in ports:
+            port_index = port_order.index(port_name)
+            try:
+                value = color_sensor.reflection(PORTS[port_name])
+                if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
+                    previous_error = _reflection_last_errors.pop(port_name, None)
+                    if _reflection_last_values.get(port_name) != value or previous_error is not None:
+                        samples.append([port_index, value, time.ticks_ms()])
+                    _reflection_last_values[port_name] = value
+                else:
+                    reason = "invalid-value"
+                    had_value = port_name in _reflection_last_values
+                    _reflection_last_values.pop(port_name, None)
+                    if _reflection_last_errors.get(port_name) != reason or had_value:
+                        errors.append([port_index, reason])
+                    _reflection_last_errors[port_name] = reason
+            except Exception as error:
+                reason = type(error).__name__
+                had_value = port_name in _reflection_last_values
+                _reflection_last_values.pop(port_name, None)
+                if _reflection_last_errors.get(port_name) != reason or had_value:
+                    errors.append([port_index, reason])
+                _reflection_last_errors[port_name] = reason
+        now = time.ticks_ms()
+        heartbeat_due = (
+            _reflection_last_heartbeat is None or
+            _ticks_diff(now, _reflection_last_heartbeat) >= 500
+        )
+        if samples or errors or heartbeat_due:
+            _reflection_sequence += 1
+            _send({"e": "reflection", "q": _reflection_sequence,
+                   "h": now, "v": samples, "x": errors})
+            _reflection_last_heartbeat = now
+        elapsed = _ticks_diff(time.ticks_ms(), cycle_started)
+        remaining = 10 - elapsed
+        await runloop.sleep_ms(remaining if remaining > 0 else 1)
 
 
 async def _check_watchdog(now=None):
@@ -3095,7 +3130,7 @@ try:
     # A transferred Hub program is already the program entry point. Invoke the
     # run loop unconditionally so startup does not depend on the runtime's
     # __name__ binding (LEGO's own uploaded example follows this pattern).
-    runloop.run(_main(), _text_worker(), _job_worker(), _sensor_worker())
+    runloop.run(_main(), _text_worker(), _job_worker(), _sensor_worker(), _reflection_worker())
 except Exception as error:
     print("BWCTRL:fatal:" + type(error).__name__ + ":" + str(error))
     raise
@@ -5192,6 +5227,21 @@ continuous_sensor_loop()
           lastReceivedAt: null,
           lastMalformedAt: null,
         },
+        reflectionTelemetry: {
+          status: "not-received",
+          sessionId: null,
+          sampleCount: 0,
+          errorCount: 0,
+          ignoredCount: 0,
+          lastReceivedAt: null,
+          lastWorkerHeartbeatAt: null,
+          lastSequence: null,
+          lastHubTick: null,
+          lastIntervalMs: null,
+          maxIntervalMs: 0,
+          ports: {},
+          lastError: null,
+        },
         recentDeviceNotificationFrames: [],
         notificationRecovery: {
           status: "not-needed",
@@ -5536,6 +5586,16 @@ continuous_sensor_loop()
         notificationRequest: { ...this._diagnostics.notificationRequest },
         notificationTelemetry: {
           ...this._diagnostics.notificationTelemetry,
+        },
+        reflectionTelemetry: {
+          ...this._diagnostics.reflectionTelemetry,
+          ports: Object.fromEntries(
+            Object.entries(this._diagnostics.reflectionTelemetry.ports || {})
+              .map(([port, reading]) => [port, {...reading}])
+          ),
+          lastError: this._diagnostics.reflectionTelemetry.lastError
+            ? {...this._diagnostics.reflectionTelemetry.lastError}
+            : null,
         },
         recentDeviceNotificationFrames: (
           this._diagnostics.recentDeviceNotificationFrames || []
@@ -6867,7 +6927,7 @@ continuous_sensor_loop()
           const controllerVersion = Number(
             String(this._controllerVersion || "").split("/").pop()
           );
-          if (![1, 2, 3].includes(controllerVersion)) {
+          if (![1, 2, 3, 4].includes(controllerVersion)) {
             return Promise.reject(
               Object.assign(
                 new Error("SPIKE controller version is not verified"),
@@ -7369,7 +7429,7 @@ continuous_sensor_loop()
         "sound.volume": "V",
         "sound.stop": "q",
         "file.service": "F",
-        "sensor.read": "R",
+        "sensor.configure_reflection": "R",
       };
       const fieldCodes = {
         port: "p",
@@ -7446,7 +7506,7 @@ continuous_sensor_loop()
             }
             continue;
           }
-          if (![2, 3].includes(controllerVersion) || !MOTOR_ANGLE_PATHS.has(value)) {
+          if (![2, 3, 4].includes(controllerVersion) || !MOTOR_ANGLE_PATHS.has(value)) {
             throw this._unsupportedError(`unsupported motor path ${value}`);
           }
         }
@@ -7493,6 +7553,125 @@ continuous_sensor_loop()
           this._sensorEdges.add(`force:${port}:released`);
         if (!wasHardPressed && hardPressed)
           this._sensorEdges.add(`force:${port}:hard pressed`);
+      }
+    }
+
+    _handleControllerReflectionSamples(message) {
+      const telemetry = this._diagnostics.reflectionTelemetry;
+      const receivedAt = Date.now();
+      if (!Number.isInteger(message?.q) ||
+          !Number.isInteger(message?.h) ||
+          !Array.isArray(message.v) ||
+          !Array.isArray(message.x)) {
+        telemetry.errorCount++;
+        telemetry.status = "malformed-message";
+        telemetry.lastError = {
+          receivedAt,
+          reason: "invalid-reflection-message-shape",
+        };
+        return;
+      }
+      telemetry.sessionId = this._connectionSession;
+      telemetry.lastSequence = message.q;
+      telemetry.lastWorkerHeartbeatAt = receivedAt;
+      if (message.v.length === 0 && message.x.length === 0) {
+        telemetry.status = "worker-active";
+        telemetry.lastHubTick = message.h;
+      }
+      const observations = this._portObservations;
+      const resolvePort = (entry) => {
+        const index = Array.isArray(entry) ? entry[0] : NaN;
+        if (!Number.isInteger(index) || index < 0 || index >= SpikePorts.length) {
+          telemetry.ignoredCount++;
+          return null;
+        }
+        const port = SpikePorts[index];
+        const observation = observations[port];
+        if (!observation ||
+            observation.sessionId !== this._connectionSession ||
+            observation.type !== "color" ||
+            !Number.isFinite(observation.lastObservedAt) ||
+            receivedAt - observation.lastObservedAt > SPIKE3.PORT_OBSERVATION_STALE_MS) {
+          telemetry.ignoredCount++;
+          return null;
+        }
+        return {port, observation};
+      };
+
+      for (const sample of message.v) {
+        const resolved = resolvePort(sample);
+        if (!resolved) continue;
+        const [, value, hubTick] = sample;
+        if (sample.length !== 3 || !Number.isInteger(value) || value < 0 || value > 100 ||
+            !Number.isInteger(hubTick)) {
+          telemetry.errorCount++;
+          telemetry.lastError = {
+            receivedAt,
+            port: resolved.port,
+            reason: "invalid-reflection-sample",
+          };
+          continue;
+        }
+        const previousPortTelemetry = telemetry.ports[resolved.port] || {
+          sampleCount: 0,
+          lastReceivedAt: null,
+          lastIntervalMs: null,
+          maxIntervalMs: 0,
+        };
+        const interval = Number.isFinite(previousPortTelemetry.lastReceivedAt)
+          ? Math.max(0, receivedAt - previousPortTelemetry.lastReceivedAt)
+          : null;
+        const current = this._portValues[resolved.port] || {};
+        const next = {
+          ...current,
+          reflection: value,
+          reflectionPercent: value,
+          reflectionReceivedAt: receivedAt,
+          reflectionSessionId: this._connectionSession,
+          reflectionDeviceType: resolved.observation.deviceType,
+          reflectionStatus: "received",
+          reflectionSampleSource: "spike3-controller-notification",
+          reflectionConnectionSession: this._connectionSession,
+          reflectionHubSequence: message.q,
+          reflectionHubTick: hubTick,
+        };
+        this._portValues[resolved.port] = next;
+        telemetry.sampleCount++;
+        telemetry.status = "received";
+        telemetry.lastReceivedAt = receivedAt;
+        telemetry.lastHubTick = hubTick;
+        telemetry.lastIntervalMs = interval;
+        if (Number.isFinite(interval)) {
+          telemetry.maxIntervalMs = Math.max(telemetry.maxIntervalMs, interval);
+        }
+        telemetry.ports[resolved.port] = {
+          sampleCount: previousPortTelemetry.sampleCount + 1,
+          lastReceivedAt: receivedAt,
+          lastIntervalMs: interval,
+          maxIntervalMs: Number.isFinite(interval)
+            ? Math.max(previousPortTelemetry.maxIntervalMs || 0, interval)
+            : previousPortTelemetry.maxIntervalMs || 0,
+        };
+      }
+
+      for (const error of message.x) {
+        const resolved = resolvePort(error);
+        if (!resolved) continue;
+        const reason = typeof error[1] === "string" ? error[1] : "read-error";
+        telemetry.errorCount++;
+        telemetry.status = "read-error";
+        telemetry.lastError = {
+          receivedAt,
+          port: resolved.port,
+          reason,
+        };
+        const current = this._portValues[resolved.port];
+        if (current) {
+          this._portValues[resolved.port] = {
+            ...current,
+            reflectionStatus: "read-error",
+          };
+        }
       }
     }
 
@@ -7779,7 +7958,9 @@ continuous_sensor_loop()
           Date.now() - this._portObservations[port].lastObservedAt <=
             SPIKE3.PORT_OBSERVATION_STALE_MS
       );
-      const signature = ports.join(",");
+      const signature = ports
+        .map((port) => `${port}:${this._portObservations[port]?.deviceType ?? ""}`)
+        .join(",");
       if (signature === this._reflectionPortsConfigured)
         return Promise.resolve();
       const previousSignature = this._reflectionPortsConfigured;
@@ -7787,7 +7968,7 @@ continuous_sensor_loop()
       if (!signature && previousSignature === null) {
         return Promise.resolve();
       }
-      return this._sendControllerCommand("sensor.read", { ports }).catch(
+      return this._sendControllerCommand("sensor.configure_reflection", { ports }).catch(
         (error) => {
           if (this._reflectionPortsConfigured === signature) {
             this._reflectionPortsConfigured = null;
@@ -7833,6 +8014,14 @@ continuous_sensor_loop()
           return;
         }
         this._handleControllerSensorSnapshot(response.v);
+        return;
+      }
+      if (response.e === "reflection") {
+        if (!this._controllerReady || this._controllerStopping) {
+          this._diagnostics.reflectionTelemetry.ignoredCount++;
+          return;
+        }
+        this._handleControllerReflectionSamples(response);
         return;
       }
       if (response.c === "o" || response.event === "pong") {
@@ -7916,7 +8105,8 @@ continuous_sensor_loop()
       const result =
         (response.result === "bw-spike-1" ||
           response.result === "bw-spike-2" ||
-          response.result === "bw-spike-3") &&
+          response.result === "bw-spike-3" ||
+          response.result === "bw-spike-4") &&
         pending.commandName === "controller.hello"
           ? {
               protocol: "brickwright-spike-controller",
@@ -7926,7 +8116,7 @@ continuous_sensor_loop()
       if (
         pending.commandName === "controller.hello" &&
         result.protocol === "brickwright-spike-controller" &&
-        [1, 2, 3].includes(result.version)
+        [1, 2, 3, 4].includes(result.version)
       ) {
         this._controllerReady = true;
         this._controllerVersion = `${result.protocol}/${result.version}`;
@@ -8311,9 +8501,11 @@ continuous_sensor_loop()
         .then((result) => {
           if (
             result.protocol !== "brickwright-spike-controller" ||
-            ![1, 2, 3].includes(result.version)
+            ![1, 2, 3, 4].includes(result.version)
           ) {
-            throw new Error("Hub controller returned an incompatible version");
+            throw new Error(
+              `Hub controller returned an incompatible version: ${JSON.stringify(result)}`
+            );
           }
           return result;
         })
@@ -9794,7 +9986,11 @@ continuous_sensor_loop()
         clearTimeout(this._streamingFallback);
         this._streamingFallback = null;
       }
-      this.setDeviceNotifications(true, 100, { source: "connection" }).catch(
+      this.setDeviceNotifications(
+        true,
+        SPIKE3_DEVICE_NOTIFICATION_INTERVAL_MS,
+        { source: "connection" }
+      ).catch(
         (error) => {
           if (!this._isCurrentConnectionSession(sessionId, link)) return;
           if (
@@ -9812,7 +10008,11 @@ continuous_sensor_loop()
      * off leaves the sensor getters holding their last value, which is what
      * the legacy "streaming mode" blocks controlled.
      */
-    setDeviceNotifications(enabled, intervalMs = 100, options = {}) {
+    setDeviceNotifications(
+      enabled,
+      intervalMs = SPIKE3_DEVICE_NOTIFICATION_INTERVAL_MS,
+      options = {}
+    ) {
       const requestedStreaming = Boolean(enabled);
       const interval = requestedStreaming ? intervalMs : 0;
       const message = new Uint8Array(3);
@@ -10738,6 +10938,11 @@ continuous_sensor_loop()
                 red,
                 green,
                 blue,
+                colorChannelReceivedAt: {
+                  red: receivedAt,
+                  green: receivedAt,
+                  blue: receivedAt,
+                },
                 receivedAt,
               },
               type
@@ -10849,15 +11054,16 @@ continuous_sensor_loop()
       for (const [port, observation] of staged.ports) {
         const previous = this._portValues[port];
         const previousObservation = this._portObservations[port];
-        const previousReflectionIsCurrent = previous?.type === "color" &&
+        const previousReflectionIsCurrent = this._controllerReady &&
+          previous?.type === "color" &&
           observation.type === "color" &&
           previousObservation?.sessionId === this._connectionSession &&
           previousObservation?.type === "color" &&
           previousObservation?.deviceType === observation.deviceType &&
-          previous.reflectionSessionId === this._connectionSession &&
+          previous.reflectionConnectionSession === this._connectionSession &&
+          previous.reflectionStatus === "received" &&
           previous.reflectionDeviceType === observation.deviceType &&
-          Number.isFinite(previous.reflectionReceivedAt) &&
-          receivedAt - previous.reflectionReceivedAt <= 500;
+          Number.isFinite(previous.reflectionReceivedAt);
         const observedValue = {
           ...observation.value,
           port,
@@ -10870,10 +11076,15 @@ continuous_sensor_loop()
           ? {
             ...observedValue,
             reflection: previous.reflection,
+            reflectionPercent: previous.reflectionPercent,
             reflectionReceivedAt: previous.reflectionReceivedAt,
             reflectionSessionId: previous.reflectionSessionId,
             reflectionDeviceType: previous.reflectionDeviceType,
             reflectionStatus: previous.reflectionStatus,
+            reflectionSampleSource: previous.reflectionSampleSource,
+            reflectionConnectionSession: previous.reflectionConnectionSession,
+            reflectionHubSequence: previous.reflectionHubSequence,
+            reflectionHubTick: previous.reflectionHubTick,
           }
           : observedValue;
         this._portObservations[port] = {
@@ -12144,7 +12355,7 @@ continuous_sensor_loop()
         if (this._devices[port]?.attachmentId !== attachmentId) {
           throw this._motorAngleCancelledError("Motor attachment changed during position mode setup");
         }
-        await this._setInputMode(port, mode, mode === 3 ? LWP3.APOS_DELTA : 1, {waitForAck: true});
+        await this._setInputMode(port, mode, LWP3.PORT_VALUE_DELTA, {waitForAck: true});
         if (this._devices[port]?.attachmentId !== attachmentId) {
           throw this._motorAngleCancelledError("Motor attachment changed during position mode setup");
         }
@@ -12660,9 +12871,9 @@ continuous_sensor_loop()
       const unlockAck = this._waitForCombinedFormatAck(
         port, state, setup, "unlock",
         (pointer, index, multiUpdate) => pointer === expectedPointer &&
-          index === setup.comboIndex && !multiUpdate
+          index === setup.comboIndex && multiUpdate
       );
-      await this._send([5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED, portId, 0x04]);
+      await this._send([5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED, portId, 0x03]);
       setup.locked = false;
       await unlockAck;
       if (!isCurrent()) throw new Error("color sensor changed during combined setup");
@@ -13580,14 +13791,9 @@ continuous_sensor_loop()
       const portId = port === "A" ? 0 : 1;
       const delta = Number.isInteger(requestedDelta)
         ? requestedDelta
-        : mode === 3
-          ? LWP3.APOS_DELTA
-          : this._devices[port]?.type === "distance"
-            ? LWP3.DISTANCE_DELTA
-            : LWP3.PORT_VALUE_DELTA;
-      // LWP3 §3.17 Port Input Format Setup Single. Delta 1 requests changes
-      // at the device's least significant reporting unit; delta 0 can request
-      // every available sample and create avoidable BLE traffic.
+        : LWP3.PORT_VALUE_DELTA;
+      // LWP3 §3.17: Delta=0 requests notifications at the fastest rate the
+      // attached device makes available. Scratch and UI share this stream.
       const previousMode = this._portModes[port];
       const previousInputFormat = this._inputFormats[port]?.status === "acknowledged"
         ? this._inputFormats[port]
@@ -14023,7 +14229,7 @@ continuous_sensor_loop()
       const portId = port === "A" ? 0 : 1;
       const request = {
         mode,
-        delta: mode === 3 ? LWP3.APOS_DELTA : 1,
+        delta: LWP3.PORT_VALUE_DELTA,
         notificationEnabled: true,
         requestedAt: Date.now(),
         status: "pending",
@@ -14108,7 +14314,7 @@ continuous_sensor_loop()
         "unlock",
         (pointer, index, multiUpdate) =>
           pointer === ((1 << setup.entries.length) - 1) &&
-          index === setup.comboIndex && !multiUpdate
+          index === setup.comboIndex && multiUpdate
       );
       if (this._devices[port]?.attachmentId !== state.attachmentId)
         throw new Error("motor detached during combined setup");
@@ -14117,7 +14323,7 @@ continuous_sensor_loop()
         0,
         LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED,
         portId,
-        0x04,
+        0x03,
       ]);
       setup.locked = false;
       await unlockAck;
@@ -14316,6 +14522,10 @@ continuous_sensor_loop()
         changed = true;
       }
       if (!changed || offset !== message.length) return;
+      next.sampleSource = "lwp3-spontaneous-combined-notification";
+      next.connectionGeneration = this._connectionGeneration;
+      next.attachmentId = device.attachmentId;
+      next.modeGeneration = this._sensorModeGenerations[port] || 0;
       next.receivedAt = now;
       this._portValues[port] = next;
       if ((pointer & entries.reduce((mask, entry, index) =>
@@ -14334,7 +14544,7 @@ continuous_sensor_loop()
         this._recordRelativePositionSample(
           port,
           next.relativePosition,
-          "apos-combined",
+          "pos-combined",
           next.relativePositionReceivedAt
         );
       }
@@ -14373,8 +14583,6 @@ continuous_sensor_loop()
         offset += size;
         if (!Number.isFinite(raw)) return;
         const metadata = device.modeMetadata[mode];
-        if (Number.isFinite(metadata.rawRange?.min) && raw < metadata.rawRange.min) return;
-        if (Number.isFinite(metadata.rawRange?.max) && raw > metadata.rawRange.max) return;
         const value = raw * Math.pow(10, -format.decimals);
         if (mode === 0 && dataSet === 0) {
           const color = normalizeEssentialLwp3ColorId(raw);
@@ -14388,9 +14596,11 @@ continuous_sensor_loop()
           next.colorReceivedAt = now;
           colorChanged = true;
         } else if (mode === 1 && dataSet === 0) {
+          if ((Number.isFinite(metadata.rawRange?.min) && raw < metadata.rawRange.min) ||
+              (Number.isFinite(metadata.rawRange?.max) && raw > metadata.rawRange.max)) continue;
           if (metadata.name !== "REFLT" || metadata.symbol !== "PCT" ||
               !Number.isFinite(metadata.siRange?.min) || !Number.isFinite(metadata.siRange?.max) ||
-              value < metadata.siRange.min || value > metadata.siRange.max || value < 0 || value > 100) return;
+              value < metadata.siRange.min || value > metadata.siRange.max || value < 0 || value > 100) continue;
           next.reflection = value;
           next.reflectionPercent = value;
           next.reflectionRawValue = raw;
@@ -14401,11 +14611,20 @@ continuous_sensor_loop()
           if (metadata.name !== "RGB I" || metadata.symbol !== "RAW") return;
           const channels = ["red", "green", "blue", "intensity"];
           const channel = channels[dataSet];
-          if (raw < 0 || raw > Math.min(1024, metadata.rawRange.max)) return;
+          if ((Number.isFinite(metadata.rawRange?.min) && raw < Math.max(0, metadata.rawRange.min)) ||
+              raw > Math.min(1024, metadata.rawRange?.max ?? 1024)) continue;
           next[channel] = raw;
+          const channelReceivedAt = {...(next.colorChannelReceivedAt || {})};
+          channelReceivedAt[channel] = now;
+          next.colorChannelReceivedAt = channelReceivedAt;
           next.colorDataMode = "RGB I";
-          next.colorRawReceivedAt = now;
-          next.rawColorStatus = "ready";
+          const rgbReady = ["red", "green", "blue"].every(name =>
+            Number.isFinite(channelReceivedAt[name]) && Number.isFinite(next[name])
+          );
+          next.colorRawReceivedAt = rgbReady
+            ? Math.max(channelReceivedAt.red, channelReceivedAt.green, channelReceivedAt.blue)
+            : null;
+          next.rawColorStatus = rgbReady ? "ready" : "partial";
         } else {
           return;
         }
@@ -14415,6 +14634,7 @@ continuous_sensor_loop()
       next.sampleSource = "lwp3-spontaneous-combined-notification";
       next.connectionGeneration = this._connectionGeneration;
       next.attachmentId = device.attachmentId;
+      next.modeGeneration = this._sensorModeGenerations[port] || 0;
       next.combinedPointer = pointer;
       next.combinedReceivedAt = now;
       next.combinedColorStatus = "ready";
@@ -14718,6 +14938,12 @@ continuous_sensor_loop()
           green: channels[1],
           blue: channels[2],
           intensity: channels[3],
+          colorChannelReceivedAt: {
+            red: now,
+            green: now,
+            blue: now,
+            intensity: now,
+          },
           colorDataMode: "RGB I",
           colorRawReceivedAt: now,
           colorReceivedAt: null,
@@ -14879,6 +15105,7 @@ continuous_sensor_loop()
       next.sampleSource = "lwp3-spontaneous-notification";
       next.connectionGeneration = this._connectionGeneration;
       next.attachmentId = device.attachmentId;
+      next.modeGeneration = this._sensorModeGenerations[port] || 0;
       const sensorTelemetry = this._recordNotificationSample(port, next, now);
       this._portValues[port] = {
         ...next,
@@ -15048,6 +15275,25 @@ continuous_sensor_loop()
       return current;
     }
 
+    _isCurrentPositionNotificationSample(port, attachmentId, mode, sample) {
+      const stream = this._notificationStreams[port];
+      const activeMode = Array.isArray(stream?.mode)
+        ? stream.mode.includes(mode)
+        : stream?.mode === mode;
+      const currentModeGeneration = this._sensorModeGenerations[port] || 0;
+      return Boolean(
+        stream &&
+        stream.connectionGeneration === this._connectionGeneration &&
+        stream.attachmentId === attachmentId &&
+        stream.modeGeneration === currentModeGeneration &&
+        activeMode &&
+        sample?.sampleSource?.startsWith("lwp3-spontaneous-") &&
+        sample.connectionGeneration === this._connectionGeneration &&
+        sample.attachmentId === attachmentId &&
+        sample.modeGeneration === stream.modeGeneration
+      );
+    }
+
     async _requestFreshApos(port, attachmentId, generation, options = {}) {
       const device = this._devices[port];
       const state = this._motorPositionModes[port];
@@ -15088,10 +15334,9 @@ continuous_sensor_loop()
       const cached = this._portValues[port];
       if (
         !options.requireFresh &&
+        this._isCurrentPositionNotificationSample(port, attachmentId, 3, cached) &&
         Number.isFinite(cached?.absolutePosition) &&
-        Number.isFinite(cached.absolutePositionReceivedAt) &&
-        requestedAt - cached.absolutePositionReceivedAt <=
-          LWP3_POSITION_CACHE_MAX_AGE_MS
+        Number.isFinite(cached.absolutePositionReceivedAt)
       ) {
         return {
           value: cached.absolutePosition,
@@ -15166,7 +15411,7 @@ continuous_sensor_loop()
         state.combinedStatus === "ready" &&
         state.combinedModes?.includes(2)
       ) {
-        streamMode = "apos-combined";
+        streamMode = "pos-combined";
       }
       if (!streamMode) {
         throw Object.assign(
@@ -15185,10 +15430,9 @@ continuous_sensor_loop()
       const cached = this._portValues[port];
       if (
         !options.requireFresh &&
+        this._isCurrentPositionNotificationSample(port, attachmentId, 2, cached) &&
         Number.isFinite(cached?.relativePosition) &&
-        Number.isFinite(cached.relativePositionReceivedAt) &&
-        requestedAt - cached.relativePositionReceivedAt <=
-          LWP3_POSITION_CACHE_MAX_AGE_MS
+        Number.isFinite(cached.relativePositionReceivedAt)
       ) {
         return {
           value: cached.relativePosition,
@@ -15273,8 +15517,7 @@ continuous_sensor_loop()
       ) return;
       const sourceMatches =
         (waiter.streamMode === "pos-single" && source === "pos-single") ||
-        (waiter.streamMode === "apos-combined" &&
-          source === "apos-combined");
+        (waiter.streamMode === "pos-combined" && source === "pos-combined");
       if (sourceMatches) waiter.resolve({value, receivedAt, sequence});
     }
 
@@ -19690,7 +19933,7 @@ continuous_sensor_loop()
         if (
           hub._controllerReady &&
           runningSlot === 0 &&
-          hub._controllerVersion === "brickwright-spike-controller/3"
+          hub._controllerVersion === "brickwright-spike-controller/4"
         ) {
           this._writeControllerSlot(0, deviceId || undefined);
           hub._recordDiagnosticEvent("internal-controller-reused", {
@@ -19744,7 +19987,7 @@ continuous_sensor_loop()
                 code: "ERR_CONTROLLER_NOT_READY",
               });
             }
-            if (hub._controllerVersion !== "brickwright-spike-controller/3") {
+            if (hub._controllerVersion !== "brickwright-spike-controller/4") {
               throw Object.assign(
                 new Error("The saved Brickwright controller must be updated"),
                 { code: "ERR_CONTROLLER_UPDATE_REQUIRED" }
@@ -19783,7 +20026,7 @@ continuous_sensor_loop()
         assertCurrent();
         if (
           hub._controllerReady &&
-          hub._controllerVersion !== "brickwright-spike-controller/3" &&
+          hub._controllerVersion !== "brickwright-spike-controller/4" &&
           savedSlot === 0 &&
           runningSlot === null
         ) {
@@ -23675,10 +23918,13 @@ continuous_sensor_loop()
           return portData.connectionSession === hub._connectionSession &&
             Date.now() - receivedAt <= SPIKE3_DEVICE_NOTIFICATION_FRESH_MS;
         }
-        if (sampleSource === "spike3-controller-notification" && reflectionSample) {
-          return portData.reflectionConnectionSession === hub._connectionSession &&
+        if (sampleSource === "spike3-controller-notification" && measurement === "reflection") {
+          const workerHeartbeatAt = hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt;
+          return portData.reflectionStatus === "received" &&
+            portData.reflectionConnectionSession === hub._connectionSession &&
             hub._controllerReady &&
-            Date.now() - receivedAt <= SPIKE3_CONTROLLER_SENSOR_FRESH_MS;
+            Number.isFinite(workerHeartbeatAt) &&
+            Date.now() - workerHeartbeatAt <= SPIKE3_CONTROLLER_SENSOR_FRESH_MS;
         }
       }
       return false;
@@ -23794,9 +24040,10 @@ continuous_sensor_loop()
       const channel = Cast.toString(args.CHANNEL).toLowerCase();
       if (!["red", "green", "blue"].includes(channel)) return "";
       const portData = this._peripheral.portValues[port];
-      const colorRawReceivedAt = Object.prototype.hasOwnProperty.call(
-        portData || {}, "colorRawReceivedAt"
-      ) ? portData.colorRawReceivedAt : portData?.receivedAt;
+      const colorRawReceivedAt = portData?.colorChannelReceivedAt?.[channel] ??
+        (Object.prototype.hasOwnProperty.call(portData || {}, "colorRawReceivedAt")
+          ? portData.colorRawReceivedAt
+          : portData?.receivedAt);
       const freshRawColor = this._hasFreshModeReading(portData, colorRawReceivedAt, port, "colorRaw");
       return freshRawColor &&
         typeof portData?.[channel] === "number"
@@ -23808,9 +24055,10 @@ continuous_sensor_loop()
       const channel = Cast.toString(args.CHANNEL).toLowerCase();
       if (!['red', 'green', 'blue'].includes(channel)) return "";
       const portData = this._peripheral.portValues[port];
-      const colorRawReceivedAt = Object.prototype.hasOwnProperty.call(
-        portData || {}, "colorRawReceivedAt"
-      ) ? portData.colorRawReceivedAt : portData?.receivedAt;
+      const colorRawReceivedAt = portData?.colorChannelReceivedAt?.[channel] ??
+        (Object.prototype.hasOwnProperty.call(portData || {}, "colorRawReceivedAt")
+          ? portData.colorRawReceivedAt
+          : portData?.receivedAt);
       const freshRawColor = this._hasFreshModeReading(portData, colorRawReceivedAt, port, "colorRaw");
       const raw = freshRawColor &&
         typeof portData?.[channel] === "number" ? portData[channel] : "";

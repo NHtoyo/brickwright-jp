@@ -369,6 +369,18 @@ function controllerSensorTunnelMessage(snapshot) {
   ]);
 }
 
+function controllerReflectionTunnelMessage({sequence, hubTick, samples = [], errors = []}) {
+  const payload = new TextEncoder().encode(
+    JSON.stringify({e: "reflection", q: sequence, h: hubTick, v: samples, x: errors}) + "\n"
+  );
+  return Uint8Array.from([
+    0x32,
+    payload.length & 0xff,
+    payload.length >> 8,
+    ...payload,
+  ]);
+}
+
 function motorRecord({
   port = 0,
   motorType = 0x31,
@@ -596,12 +608,12 @@ async function connect(setupResult) {
   if (!setupResult.failRequestWrite) {
     assert.deepEqual(
       unpackMessage(Uint8Array.from(device.writes[1])),
-      [0x28, 100, 0],
-      "the hub is asked for 100 ms device notifications"
+      [0x28, 1, 0],
+      "the hub is asked for its fastest available device notifications"
     );
     assert.equal(
       Buffer.from(device.writes[1]).toString("hex"),
-      "062b670002",
+      Buffer.from(packMessage([0x28, 1, 0])).toString("hex"),
       "the raw 0x28 request uses LEGO's expected SPIKE COBS framing"
     );
   }
@@ -682,10 +694,10 @@ async function acknowledgeEssentialApos(state, portId = 0) {
     device.writes
       .filter((message) => message[2] === 0x41 && message[3] === portId)
       .at(-1),
-    [10, 0, 0x41, portId, 3, 15, 0, 0, 0, 1],
-    "APOS mode 3 uses a 15-degree notification threshold"
+    [10, 0, 0x41, portId, 3, 0, 0, 0, 0, 1],
+    "APOS mode 3 requests every available notification"
   );
-  device.emitLWP3([10, 0, 0x47, portId, 3, 15, 0, 0, 0, 1]);
+  device.emitLWP3([10, 0, 0x47, portId, 3, 0, 0, 0, 0, 1]);
   await tick();
 }
 
@@ -705,7 +717,7 @@ async function acknowledgeEssentialDistance(state, portId = 1, {mode = 0, unit =
   device.emitLWP3([14, 0, 0x44, portId, mode, 3, ...range]);
   device.emitLWP3([6 + Buffer.byteLength(unit), 0, 0x44, portId, mode, 4, ...Buffer.from(unit)]);
   await tick();
-  const delta = 10;
+  const delta = 0;
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x41 && message[3] === portId && message[4] === mode
   ), `distance input format request for port ${port}`);
@@ -926,7 +938,7 @@ function attachFakeControllerHub(
     helloResponseDelayMs = 0,
     suppressReadyMarker = false,
     ignoreFirstHellos = 0,
-    controllerVersion = 3,
+    controllerVersion = 4,
     failProgramFlowStart = false,
     failClearSlots = [],
   } = {}
@@ -1213,6 +1225,7 @@ function attachFakeControllerHub(
           c: "matrix.clear",
           b: "sound.beep",
           q: "sound.stop",
+          R: "sensor.configure_reflection",
           Z: "motor_pair.stop",
         };
         const fieldNames = {
@@ -1470,7 +1483,7 @@ test("Web Bluetooth requests notifications and records the hub acknowledgement",
   const diagnostics = JSON.parse(state.ext.getCommunicationDiagnostics());
   assert.equal(diagnostics.notificationRequest.status, "acknowledged");
   assert.equal(diagnostics.notificationRequest.responseCode, 0);
-  assert.equal(diagnostics.notificationRequest.requestMessageHex, "286400");
+  assert.equal(diagnostics.notificationRequest.requestMessageHex, "280100");
   assert.equal(diagnostics.notificationRequest.responseMessageHex, "2900");
   assert.equal(
     diagnostics.notificationTelemetry.validNotificationCount,
@@ -1604,12 +1617,15 @@ test("Prime color reports use numeric IDs, reject invalid colors, and retain fre
 
   hub._controllerReady = true;
   hub._diagnostics.controllerStatus = "ready";
-  hub._handleTunnelMessage(controllerSensorTunnelMessage({
-    ports: {A: {reflection: 42}},
-  }));
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 1,
+    hubTick: 100,
+    samples: [[0, 42, 100]],
+  })));
   const reflectionReceivedAt = hub.portValues.A.reflectionReceivedAt;
   assert.equal(hub.portValues.A.reflection, 42);
   assert.ok(Number.isFinite(reflectionReceivedAt));
+  assert.ok(Number.isFinite(hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt));
 
   state.device.tx.emit(packMessage(notification(colorRecord({color: 77}))));
   assert.equal(state.ext.getColor({PORT: "A"}), "");
@@ -1621,6 +1637,88 @@ test("Prime color reports use numeric IDs, reject invalid colors, and retain fre
 
   state.device.tx.emit(packMessage(notification(motorRecord({port: 0}))));
   assert.equal(Object.hasOwn(hub.portValues.A, "reflection"), false);
+});
+
+test("Prime reflection comes from autonomous controller notifications shared by UI and Scratch", async () => {
+  const state = setup();
+  await connect(state);
+  const fakeHub = attachFakeControllerHub(state);
+  const hub = state.ext._peripheral._spike3;
+  hub._rateLimiter.reserve = () => 0;
+  await state.ext.installHubController({SLOT: 19});
+
+  state.device.tx.emit(packMessage(notification(colorRecord({color: 5}))));
+  await waitUntil(
+    () => fakeHub.receivedRequests.some(({c}) => c === "R"),
+    "the controller should receive one topology configuration for color port A"
+  );
+  const reflectionConfigCount = fakeHub.receivedRequests.filter(({c}) => c === "R").length;
+  assert.deepEqual(
+    fakeHub.receivedRequests.find(({c}) => c === "R").z,
+    ["A"],
+    "only connected color ports are configured on the hub worker"
+  );
+
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 1,
+    hubTick: 100,
+    samples: [[0, 37, 100]],
+  })));
+  assert.equal(state.ext.getReflection({PORT: "A"}), 37);
+  assert.equal(
+    state.runtime.brickwrightSpikePrimeControl.getState().portSensors.A.reflection,
+    37,
+    "the UI API and Scratch reporter use the same received sample"
+  );
+  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 1);
+
+  // A stationary value remains valid while the hub worker heartbeat continues;
+  // it is not resent or counted as a new measurement.
+  const stationaryReceivedAt = Date.now() - 5000;
+  hub.portValues.A.reflectionReceivedAt = stationaryReceivedAt;
+  state.device.tx.emit(packMessage(notification(colorRecord({color: 5}))));
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 2,
+    hubTick: 600,
+  })));
+  assert.equal(state.ext.getReflection({PORT: "A"}), 37);
+  assert.equal(hub.portValues.A.reflectionReceivedAt, stationaryReceivedAt);
+  assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 1);
+
+  hub._diagnostics.reflectionTelemetry.lastWorkerHeartbeatAt = Date.now() - 1501;
+  assert.equal(state.ext.getReflection({PORT: "A"}), "",
+    "a silent controller worker invalidates the visible value");
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 3,
+    hubTick: 1100,
+  })));
+  assert.equal(state.ext.getReflection({PORT: "A"}), 37,
+    "a spontaneous worker heartbeat restores the still-current stationary value");
+
+  for (let index = 0; index < 20; index++) {
+    state.ext.getReflection({PORT: "A"});
+    state.runtime.brickwrightSpikePrimeControl.getState();
+  }
+  assert.equal(fakeHub.receivedRequests.filter(({c}) => c === "R").length,
+    reflectionConfigCount, "reading the UI or Scratch reporter sends no hub read/configure request");
+  assert.equal(fakeHub.receivedRequests.some(({c}) => c === "sensor.read"), false,
+    "there is no PC-side periodic sensor read command");
+
+  const sensorWorker = source.slice(source.indexOf("async def _sensor_worker():"),
+    source.indexOf("async def _reflection_worker():"));
+  const reflectionWorker = source.slice(source.indexOf("async def _reflection_worker():"),
+    source.indexOf("async def _check_watchdog("));
+  assert.doesNotMatch(sensorWorker, /_reflection_ports|reflection_due/,
+    "reflection sampling is separate from the auxiliary 250ms worker");
+  assert.match(reflectionWorker, /color_sensor\.reflection\(PORTS\[port_name\]\)/);
+  assert.match(reflectionWorker, /_reflection_last_values\.get\(port_name\) != value/,
+    "unchanged readings are not resent as new samples");
+  assert.match(reflectionWorker, /_ticks_diff\(now, _reflection_last_heartbeat\) >= 500/,
+    "stationary cached values stay usable through a separate worker heartbeat");
+  assert.match(source, /runloop\.run\(_main\(\), _text_worker\(\), _job_worker\(\), _sensor_worker\(\), _reflection_worker\(\)\)/);
+  assert.equal(unpackWrittenMessages(state.device.writes).some(message =>
+    message[0] === 0x28 && message[1] === 1 && message[2] === 0), true,
+  "Prime receives the fastest positive standard notification interval request");
 });
 
 test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness", async () => {
@@ -1673,6 +1771,9 @@ test("Prime SPIKE reporters preserve measured zero, units, and sensor freshness"
   state.ext._peripheral.portValues.C.receivedAt = Date.now() - 3000;
   state.ext._peripheral.portValues.A.receivedAt = Date.now() - 3000;
   state.ext._peripheral.portValues.A.colorRawReceivedAt = Date.now() - 3000;
+  state.ext._peripheral.portValues.A.colorChannelReceivedAt = {
+    red: Date.now() - 3000,
+  };
   state.ext._peripheral.portValues.D.receivedAt = Date.now() - 3000;
   assert.equal(ext.getAcceleration({AXIS: "z"}), "");
   assert.equal(ext.getAngle({AXIS: "yaw"}), "");
@@ -1853,8 +1954,8 @@ test("a missing notification acknowledgement gets at most one read-only recovery
     ([type]) => type === 0x28
   );
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[0], [0x28, 100, 0]);
-  assert.deepEqual(requests[1], [0x28, 100, 0]);
+  assert.deepEqual(requests[0], [0x28, 1, 0]);
+  assert.deepEqual(requests[1], [0x28, 1, 0]);
   assert.equal(
     unpackWrittenMessages(state.device.writes).some(([type]) =>
       [0x1e, 0x32, 0x46, 0x0c, 0x10].includes(type)
@@ -2412,7 +2513,7 @@ test("controller installation is non-modal, CRC-checked, transferred, started, a
   const original = Buffer.from(fakeHub.slots.get(19));
   const result = await state.ext.installHubController({ SLOT: 19 });
   assert.equal(result.protocol, "brickwright-spike-controller");
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.deepEqual(state.confirmationCalls, []);
   assert.deepEqual(state.alertCalls, []);
   assert.equal(fakeHub.running, true);
@@ -2477,7 +2578,7 @@ test("controller installation is non-modal, CRC-checked, transferred, started, a
   );
   const diagnostics = JSON.parse(state.ext.getCommunicationDiagnostics());
   assert.equal(diagnostics.controllerStatus, "ready");
-  assert.equal(diagnostics.controllerVersion, "brickwright-spike-controller/3");
+  assert.equal(diagnostics.controllerVersion, "brickwright-spike-controller/4");
   assert.equal(diagnostics.controllerInstallAttempt.outcome, "ready");
   assert.equal(
     diagnostics.controllerInstallAttempt.lastSuccessfulStage,
@@ -3123,7 +3224,7 @@ test("control center exposes an explicit read-only controller verification actio
 
   const result = await api.verifyController();
 
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.equal(fakeHub.helloCount, 1);
   assert.equal(
     JSON.parse(state.ext.getCommunicationDiagnostics()).lastWrite
@@ -3164,7 +3265,7 @@ test("control center explicitly restarts only the current hub's saved controller
   state.clock.advance(100);
   const result = await firstStart;
 
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.equal(result.slot, 19);
   assert.equal(fakeHub.running, true);
   assert.equal(
@@ -3261,7 +3362,7 @@ test("legacy explicit slot recovery registers only after a fresh start and hello
 
   const result = await api.recoverControllerSlot(6);
 
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.equal(result.registeredSlot, 6);
   assert.equal(fakeHub.startCount, startsBeforeRecovery + 1);
   assert.equal(api.getState().controllerSlot, 6);
@@ -3395,7 +3496,7 @@ test("control center installs to slot 0 by default without a migration", async (
   const result =
     await state.runtime.brickwrightSpikePrimeControl.installController();
 
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.equal(fakeHub.currentUpload.slot, 0);
   assert.equal(fakeHub.running, true);
   assert.equal(
@@ -3536,7 +3637,7 @@ test("reinstall stops the running controller before clearing and replacing the s
   assert.ok(clearMessageIndex < startMessageIndex);
   assert.equal(fakeHub.events[stopIndex].slot, 6);
   assert.ok(fakeHub.receivedCommands.includes("controller.stop_all"));
-  assert.equal(result.version, 3);
+  assert.equal(result.version, 4);
   assert.equal(fakeHub.running, true);
   assert.equal(hub._runningControllerSlot, 6);
   await state.ext.setPixel({ X: 1, Y: 1, BRIGHTNESS: 100 });
@@ -4096,7 +4197,7 @@ test("fake-device records probe 00 bytes, Python markers, and a simulated flow l
   );
   assert.equal(
     result.transferResponses.notificationRequest.requestMessageHex,
-    "286400"
+    "280100"
   );
   assert.equal(
     result.transferResponses.notificationRequest.responseMessageHex,
@@ -5323,8 +5424,8 @@ test("Essential rejects nonexistent ports and executes motor commands on real LW
   const inputFormat = device.writes.find((message) => message[2] === 0x41);
   assert.deepEqual(
     inputFormat,
-    [10, 0, 0x41, 0, 3, 15, 0, 0, 0, 1],
-    "the default absolute-angle stream uses a 15-degree change threshold"
+    [10, 0, 0x41, 0, 3, 0, 0, 0, 0, 1],
+    "the default absolute-angle stream requests every available sample"
   );
   const writesBeforeInvalidPort = device.writes.length;
   await assert.rejects(
@@ -5384,7 +5485,7 @@ test("Essential classifies the real Medium Angular Motor ID from AttachedIO", as
   const modeRequest = device.writes.find(
     (message) => message[2] === 0x41 && message[3] === 0 && message[4] === 3
   );
-  assert.deepEqual(modeRequest, [10, 0, 0x41, 0, 3, 15, 0, 0, 0, 1]);
+  assert.deepEqual(modeRequest, [10, 0, 0x41, 0, 3, 0, 0, 0, 0, 1]);
 
   device.emitLWP3([6, 0, 0x45, 0, 0xc4, 0xff]); // APOS -60 => 300° normalized
   await tick();
@@ -5569,7 +5670,7 @@ test("Essential communication diagnostics include bounded raw LWP3 TX and RX fra
   );
   assert.deepEqual(
     device.writes.slice(writesBeforeFallback).at(-1),
-    [10, 0, 0x41, 0, 3, 15, 0, 0, 0, 1],
+    [10, 0, 0x41, 0, 3, 0, 0, 0, 0, 1],
     "fallback explicitly re-subscribes APOS even if the cached mode was 3"
   );
   const initialFrames = JSON.parse(
@@ -5715,7 +5816,7 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
     const request = device.writes.filter(message =>
       message[2] === 0x41 && message[3] === 0 && message[4] === mode
     ).at(-1);
-    const delta = mode === 3 ? 15 : 1;
+    const delta = 0;
     assert.deepEqual(request, [10, 0, 0x41, 0, mode, delta, 0, 0, 0, 1]);
     device.emitLWP3([10, 0, 0x47, 0, mode, delta, 0, 0, 0, 1]);
     await tick();
@@ -5729,9 +5830,9 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
   ).at(-1);
   assert.deepEqual(combinedSetup, [9, 0, 0x42, 0, 0x01, 0, 0x30, 0x20, 0x10]);
   await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x42 && message[3] === 0 && message[4] === 0x04
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x03
   ), "Combined Mode is unlocked");
-  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x07, 0x00]);
+  device.emitLWP3([7, 0, 0x48, 0, 0x80, 0x07, 0x00]);
   await tick();
 
   assert.equal(motorState.combinedStatus, "ready");
@@ -5773,10 +5874,10 @@ test("Essential switches to verified mode-2 POS on demand and reset restores APO
   assert.deepEqual(device.writes.filter(message => message[2] === 0x22 && message[4] === 2).at(-1),
     [6, 0, 0x22, 0, 2, 0x80], "read the POS data format before switching modes");
   assert.deepEqual(device.writes.filter(message => message[2] === 0x41 && message[4] === 2).at(-1),
-    [10, 0, 0x41, 0, 2, 1, 0, 0, 0, 1]);
+    [10, 0, 0x41, 0, 2, 0, 0, 0, 0, 1]);
   assert.equal(router.portValues.A.inputFormatStatus, "acknowledged");
   assert.equal(router.portValues.A.inputMode, 2);
-  assert.equal(router.portValues.A.inputDelta, 1);
+  assert.equal(router.portValues.A.inputDelta, 0);
 
   // 0x45 POS payload is an int32 little-endian value. It must not be reduced
   // modulo 360 into a fabricated APOS angle.
@@ -5989,10 +6090,10 @@ test("Essential ignores duplicate metadata and rejects a mismatched mode-2 setup
   assert.equal(port.inputFormatStatus, "rejected-or-mismatched");
   assert.equal(port.inputMode, 3, "the previously ACK-confirmed APOS mode remains authoritative");
   assert.equal(port.requestedInputMode, null);
-  assert.equal(port.inputDelta, 15);
+  assert.equal(port.inputDelta, 0);
   assert.equal(port.notificationsEnabled, true);
   assert.equal(port.inputFormatResponse.mode, 3);
-  assert.equal(port.inputFormatResponse.delta, 15);
+  assert.equal(port.inputFormatResponse.delta, 0);
   assert.equal(port.inputFormatResponse.notificationEnabled, true);
   assert.equal(typeof port.inputFormatResponse.receivedAt, "number");
   assert.equal(device.writes.slice(writesBeforeMismatchedAck).some(message => message[2] === 0x21), false,
@@ -6227,9 +6328,9 @@ test("Essential color Combined Mode follows the advertised mask and preserves de
   ).at(-1);
   assert.deepEqual(combineRequest.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
   await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x42 && message[3] === 0 && message[4] === 0x04
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x03
   ), "Combined Mode unlock");
-  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x3f, 0x00]);
+  device.emitLWP3([7, 0, 0x48, 0, 0x80, 0x3f, 0x00]);
   await tick();
   const combinedState = ext._peripheral._essential._devices.A.colorModes;
   assert.equal(combinedState.combinedStatus, "ready", JSON.stringify({
@@ -6674,9 +6775,9 @@ test("Essential Combined Mode streams color, reflection, and exact RGB I data to
   ).at(-1);
   assert.deepEqual(combinedSetup.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
   await waitUntil(() => device.writes.some(message =>
-    message[2] === 0x42 && message[3] === portId && message[4] === 0x04
+    message[2] === 0x42 && message[3] === portId && message[4] === 0x03
   ), "Combined Mode unlock sent");
-  device.emitLWP3([7, 0, 0x48, portId, 0x00, 0x3f, 0x00]);
+  device.emitLWP3([7, 0, 0x48, portId, 0x80, 0x3f, 0x00]);
   await tick();
   const essential = ext._peripheral._essential;
   assert.equal(essential._devices.A.colorModes.combinedStatus, "ready", JSON.stringify({
@@ -6805,7 +6906,7 @@ test("Essential COLOR request, metadata, wire IDs, UI values, and Scratch matchi
   assert.equal(modeDiagnostics.acknowledgedMode, 0);
   assert.deepEqual(modeDiagnostics.inputFormat, {
     mode: 0,
-    delta: 1,
+    delta: 0,
     notificationEnabled: true,
     status: "acknowledged",
     requestedAt: modeDiagnostics.inputFormat.requestedAt,
@@ -6840,12 +6941,12 @@ test("Essential COLOR request, metadata, wire IDs, UI values, and Scratch matchi
   const setupFrame = diagnostics.colorSensorProtocolFrames.find(frame =>
     frame.direction === "tx" && frame.messageType === 0x41 && frame.frameHex[8] === "0"
   );
-  assert.equal(setupFrame.frameHex, "0a004100000100000001",
-    "0x41 configures COLOR mode 0 for spontaneous notifications with unit delta");
+  assert.equal(setupFrame.frameHex, "0a004100000000000001",
+    "0x41 configures COLOR mode 0 for fastest spontaneous notifications");
   const setupAck = diagnostics.colorSensorProtocolFrames.find(frame =>
     frame.direction === "rx" && frame.messageType === 0x47 && frame.frameHex[8] === "0"
   );
-  assert.equal(setupAck.frameHex, "0a004700000100000001",
+  assert.equal(setupAck.frameHex, "0a004700000000000001",
     "0x47 acknowledges the requested COLOR mode and delta");
   const valueFrames = diagnostics.colorSensorProtocolFrames.filter(frame =>
     frame.direction === "rx" && frame.messageType === 0x45
@@ -7290,7 +7391,7 @@ test("Essential relative angle moves use fresh cumulative POS in both directions
   assert.equal(degreeCommands().length, commandsBeforeZero, "zero delta sends no motor output");
 });
 
-test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the target", async () => {
+test("Essential absolute angle moves use the active APOS cache, await 0x82, and verify the target", async () => {
   const state = setup({ hubKind: "essential" });
   await connectEssential(state);
   const { device, ext } = state;
@@ -7308,7 +7409,8 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
   const degreeCommands = () => device.writes.filter(message =>
     message[2] === 0x81 && message[5] === 0x0b
   );
-  // A deliberately stale cached APOS must not start this move.
+  // A stationary motor can keep a valid APOS cache while the acknowledged
+  // spontaneous notification stream remains active.
   rawApos(90);
   await tick();
   for (const [start, target, path, expectedDegrees, positive] of [
@@ -7319,6 +7421,8 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
     [90, 270, "clockwise", 180, true],
     [90, 270, "counterclockwise", 180, false],
   ]) {
+    rawApos(start);
+    await tick();
     ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
     const commandsBefore = degreeCommands().length;
     let settled = false;
@@ -7328,12 +7432,10 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
       settled = true;
       return value;
     });
-    await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter before angle command");
     assert.equal(valueReads(), 0, "angle move waits for spontaneous APOS without a value read");
-    await tick();
-    assert.equal(degreeCommands().length, commandsBefore, "cached APOS is not used");
-    rawApos(start);
     await waitUntil(() => degreeCommands().length === commandsBefore + 1, "one 0x0B angle command");
+    assert.equal(ext._peripheral._essential._absolutePositionWaiters.A, undefined,
+      "a valid stationary cache is not blocked by its age alone");
     const packet = degreeCommands().at(-1);
     const requestedDegrees = packet[6] | (packet[7] << 8) | (packet[8] << 16) | (packet[9] << 24);
     assert.equal(requestedDegrees, expectedDegrees);
@@ -7352,13 +7454,11 @@ test("Essential absolute angle moves read fresh APOS, await 0x82, and verify the
   }
 
   const commandsBeforeZero = degreeCommands().length;
-  ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
+  rawApos(0);
+  await tick();
   const zeroMove = ext.motorRunToPosition({
     PORT: "A", POSITION: 0, PATH: "shortest", SPEED: 40
   });
-  await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "fresh APOS waiter for zero delta");
-  assert.equal(valueReads(), 0);
-  rawApos(0);
   await zeroMove;
   assert.equal(degreeCommands().length, commandsBeforeZero, "zero delta sends no motor output");
 });
@@ -7382,6 +7482,8 @@ test("Essential serializes same-port angle moves and ignores stale completion fe
     message[2] === 0x81 && message[5] === 0x0b
   );
   const readsBeforeMoves = aposReads();
+  rawApos(10);
+  await tick();
 
   const first = ext.motorRunToPosition({
     PORT: "A", POSITION: 20, PATH: "shortest", SPEED: 40
@@ -7389,9 +7491,7 @@ test("Essential serializes same-port angle moves and ignores stale completion fe
   const second = ext.motorRunToPosition({
     PORT: "A", POSITION: 30, PATH: "shortest", SPEED: 40
   });
-  await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "first move requests a fresh APOS");
   assert.equal(aposReads(), 0, "moves consume the shared APOS notification stream");
-  rawApos(10);
   await waitUntil(() => degreeCommands().length === 1, "first output command");
   await tick();
   assert.equal(aposReads(), 0, "second move waits for the first to complete using shared notifications");
@@ -7399,10 +7499,6 @@ test("Essential serializes same-port angle moves and ignores stale completion fe
   device.emitLWP3([5, 0, 0x82, 0, 0x01]);
   device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "first move requests target verification");
-  assert.equal(aposReads(), 0);
-  rawApos(20);
-  ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
-  await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "second move requests its own fresh APOS");
   assert.equal(aposReads(), 0);
   rawApos(20);
   await waitUntil(() => degreeCommands().length === 2, "second output command");
@@ -7456,7 +7552,8 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
   );
   assert.equal(degreeCommands().length, 1, "discard does not trigger a retry");
 
-  ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
+  ext._peripheral.portValues.A.absolutePosition = null;
+  ext._peripheral.portValues.A.absolutePositionReceivedAt = null;
   const noApos = ext.motorRunToPosition({
     PORT: "A", POSITION: 90, PATH: "shortest", SPEED: 40
   });
@@ -7485,15 +7582,12 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
     "a stop block rejects the pending angle move"
   );
 
-  ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
   const resumed = ext.motorRunToPosition({
     PORT: "A", POSITION: 90, PATH: "shortest", SPEED: 40
   });
   let resumedSettled = false;
   resumed.then(() => { resumedSettled = true; });
-  await waitUntil(() => ext._peripheral._essential._absolutePositionWaiters.A, "new move APOS request");
   assert.equal(aposReads(), 0);
-  rawApos(0);
   await waitUntil(() => degreeCommands().length === 3, "new move output command");
   device.emitLWP3([5, 0, 0x82, 0, 0x02]);
   await tick();
@@ -7508,7 +7602,8 @@ test("Essential angle move reports APOS/discard failures and cancels safely", as
   rawApos(90);
   await resumed;
 
-  ext._peripheral.portValues.A.absolutePositionReceivedAt = Date.now() - 1000;
+  ext._peripheral.portValues.A.absolutePosition = null;
+  ext._peripheral.portValues.A.absolutePositionReceivedAt = null;
   const disconnected = ext.motorRunToPosition({
     PORT: "A", POSITION: 180, PATH: "shortest", SPEED: 40
   });
