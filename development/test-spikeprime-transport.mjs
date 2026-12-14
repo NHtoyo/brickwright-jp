@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import assert from "node:assert/strict";
+import {performance} from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 
@@ -853,6 +854,53 @@ function autoAcknowledgeEssentialPositionModes(state) {
   };
 }
 
+function autoRespondEssentialCombinedSetup(state, {rejectSetResponses = 0} = {}) {
+  const {device} = state;
+  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
+  let rejectedSetResponses = 0;
+  let lastAck = {pointer: 0, index: 0};
+  device.rx.writeValueWithoutResponse = async packet => {
+    await originalWrite(packet);
+    const message = device.writes.at(-1);
+    if (message[2] === 0x41) {
+      device.emitLWP3([10, 0, 0x47, ...message.slice(3, 10)]);
+      return;
+    }
+    if (message[2] !== 0x42) return;
+    const port = message[3];
+    const subcommand = message[4];
+    if (subcommand === 0x02) {
+      lastAck = {pointer: 0, index: 0};
+      device.emitLWP3([7, 0, 0x48, port, 0, 0, 0]);
+    } else if (subcommand === 0x01) {
+      const expectedPointer = (1 << (message[0] - 6)) - 1;
+      const index = message[5];
+      const reject = rejectedSetResponses < rejectSetResponses;
+      if (reject) rejectedSetResponses += 1;
+      const pointer = reject ? expectedPointer & (expectedPointer - 1) : expectedPointer;
+      lastAck = {pointer, index};
+      device.emitLWP3([
+        7, 0, 0x48, port, index,
+        pointer & 0xff, (pointer >> 8) & 0xff,
+      ]);
+    } else if (subcommand === 0x03) {
+      device.emitLWP3([
+        7, 0, 0x48, port, 0x80 | lastAck.index,
+        lastAck.pointer & 0xff, (lastAck.pointer >> 8) & 0xff,
+      ]);
+    } else if (subcommand === 0x04) {
+      device.emitLWP3([
+        7, 0, 0x48, port, lastAck.index,
+        lastAck.pointer & 0xff, (lastAck.pointer >> 8) & 0xff,
+      ]);
+    } else if (subcommand === 0x06) {
+      lastAck = {pointer: 0, index: 0};
+      device.emitLWP3([7, 0, 0x48, port, 0, 0, 0]);
+    }
+  };
+  return () => device.emitLWP3([7, 0, 0x48, 0, 0, 0, 0]);
+}
+
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
@@ -1655,6 +1703,31 @@ test("Prime color reports use numeric IDs, reject invalid colors, and retain fre
   assert.equal(Object.hasOwn(hub.portValues.A, "reflection"), false);
 });
 
+test("Prime gesture reporters accept fresh events and reject stale controller snapshots", async () => {
+  const state = setup();
+  await connect(state);
+  const hub = state.ext._peripheral._spike3;
+  hub._controllerReady = true;
+  hub._diagnostics.controllerStatus = "ready";
+
+  hub._handleControllerSensorSnapshot({gesture: "shake"});
+  assert.equal(state.ext.getGesture(), "shake");
+  assert.equal(state.ext.isGesture({GESTURE: "shake"}), true);
+
+  hub._lastControllerGestureReceivedAt = Date.now() - 1600;
+  assert.equal(hub._controllerSensorSnapshotCurrent, true,
+    "the surrounding snapshot can remain fresh while its gesture is stale");
+  assert.equal(state.ext.getGesture(), "none",
+    "a stale gesture event is not returned as the current gesture");
+
+  hub._handleControllerSensorSnapshot({gesture: "not-a-spike-gesture"});
+  assert.equal(state.ext.getGesture(), "none",
+    "invalid gesture values are cleared instead of accepted");
+  hub._controllerReady = false;
+  assert.equal(state.ext.getGesture(), "",
+    "gesture data is unavailable when the controller is not ready");
+});
+
 test("Prime reflection comes from autonomous controller notifications shared by UI and Scratch", async () => {
   const state = setup();
   await connect(state);
@@ -1722,11 +1795,87 @@ test("Prime reflection comes from autonomous controller notifications shared by 
     sequence: 4,
     hubTick: 400,
     generation: hub._reflectionConfigurationGeneration,
-    samples: [[0, 37, 400]],
+    samples: [[0, 37, 400, 3]],
   })));
   assert.equal(state.ext.getReflection({PORT: "A"}), 37,
     "a fresh identical-valued sample restores the visible value");
   assert.equal(hub._diagnostics.reflectionTelemetry.sampleCount, 3);
+
+  // Distinct API-return results must all cross the worker tunnel, whether the
+  // value is stationary or changes on every call. Frame and sample sequences
+  // are independent: the per-port sample counter has no gap for q=3's
+  // heartbeat, which contained no sample.
+  for (let index = 0; index < 100; index++) {
+    state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+      sequence: 5 + index,
+      hubTick: 500 + index,
+      generation: hub._reflectionConfigurationGeneration,
+      samples: [[0, 37, 500 + index, 4 + index]],
+    })));
+  }
+  for (let index = 0; index < 100; index++) {
+    state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+      sequence: 105 + index,
+      hubTick: 600 + index,
+      generation: hub._reflectionConfigurationGeneration,
+      samples: [[0, index % 101, 600 + index, 104 + index]],
+    })));
+  }
+  state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+    sequence: 205,
+    hubTick: 700,
+    generation: hub._reflectionConfigurationGeneration,
+    samples: [[0, 100, 700, 204]],
+    metrics: {
+      apiCalls: 204,
+      validResults: 204,
+      internalUpdates: null,
+      readResultSequenceKind: "reflection-api-return",
+      ports: {
+        A: {
+          apiCalls: 204,
+          validResults: 204,
+          invalidResults: 0,
+          readErrors: 0,
+          lastReadResultSequence: 204,
+          sampleSendAttempts: 204,
+          sampleSendSuccesses: 203,
+          sampleSendErrors: 0,
+          lastApiDurationMs: 1,
+        },
+      },
+      sampleSendAttempts: 204,
+      sampleSendSuccesses: 203,
+      frameSendAttempts: 205,
+      frameSendSuccesses: 204,
+      sendErrors: 0,
+    },
+  })));
+  const reflectionTelemetry = hub._diagnostics.reflectionTelemetry;
+  assert.equal(reflectionTelemetry.sampleCount, 204,
+    "the three earlier results and all 201 additional API-return samples are accepted");
+  assert.equal(reflectionTelemetry.ports.A.sampleCount, 204);
+  assert.equal(reflectionTelemetry.ports.A.lastSampleSequence, 204,
+    "sample sequence is tracked independently from TunnelMessage frame sequence");
+  assert.equal(reflectionTelemetry.ports.A.sampleGapCount, 0);
+  assert.equal(reflectionTelemetry.ports.A.duplicateSampleCount, 0);
+  assert.equal(reflectionTelemetry.receivedFrameCount, 205);
+  assert.equal(reflectionTelemetry.decodedFrameCount, 205);
+  assert.equal(reflectionTelemetry.acceptedFrameCount, 205);
+  assert.equal(reflectionTelemetry.apiReadResultCount, 204);
+  assert.equal(reflectionTelemetry.internalSensorUpdateCount, null,
+    "the public reflection API does not expose an internal sensor update counter");
+  assert.equal(reflectionTelemetry.readResultSequenceKind, "reflection-api-return");
+  assert.equal(reflectionTelemetry.ports.A.apiCallCount, 204);
+  assert.equal(reflectionTelemetry.ports.A.apiReadResultCount, 204);
+  assert.equal(reflectionTelemetry.ports.A.sampleSendAttempts, 204);
+  assert.equal(reflectionTelemetry.ports.A.sampleSendSuccesses, 203,
+    "worker counters retain their before-send snapshot semantics");
+  assert.equal(reflectionTelemetry.sampleGapCount, 0);
+  assert.equal(reflectionTelemetry.duplicateSampleCount, 0);
+  assert.equal(reflectionTelemetry.frameGapCount, 0);
+  assert.equal(reflectionTelemetry.outOfOrderFrameCount, 0);
+  assert.equal(state.ext.getReflection({PORT: "A"}), 100);
 
   for (let index = 0; index < 20; index++) {
     state.ext.getReflection({PORT: "A"});
@@ -1746,6 +1895,14 @@ test("Prime reflection comes from autonomous controller notifications shared by 
   assert.match(reflectionWorker, /color_sensor\.reflection\(PORTS\[port_name\]\)/);
   assert.doesNotMatch(reflectionWorker, /_reflection_last_values\.get\(port_name\)\s*!=\s*value/,
     "value equality must not suppress a read result");
+  assert.match(reflectionWorker, /"readResultSequenceKind": "reflection-api-return"/,
+    "API call results are explicitly distinguished from sensor-internal updates");
+  assert.match(reflectionWorker, /"internalUpdates": None/,
+    "the unavailable sensor-internal update counter is never fabricated");
+  assert.match(reflectionWorker, /if metrics_due or errors:/,
+    "diagnostic metrics are not serialized into every high-rate sample frame");
+  assert.match(reflectionWorker, /await runloop\.sleep_ms\(1\)/,
+    "the worker cooperatively yields without imposing a 10 ms sampling interval");
   assert.match(reflectionWorker, /_ticks_diff\(now, _reflection_last_heartbeat\) >= 500/,
     "stationary cached values stay usable through a separate worker heartbeat");
   assert.match(source, /runloop\.run\(_main\(\), _text_worker\(\), _job_worker\(\), _sensor_worker\(\), _reflection_worker\(\)\)/);
@@ -5872,6 +6029,8 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
   ).at(-1);
   assert.deepEqual(combinedSetup, [9, 0, 0x42, 0, 0x01, 0, 0x30, 0x20, 0x10]);
+  // 0x42 SetCombination has its own 0x48 confirmation before unlock.
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x07, 0x00]);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x03
   ), "Combined Mode is unlocked");
@@ -5904,7 +6063,7 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
     "Combined Mode reports values spontaneously; the PC sends no periodic reads");
 });
 
-test("Essential Combined Mode motor setup tries every verified advertised candidate before stopping", async () => {
+test("Essential Combined Mode motor retries advertised candidates only after confirmed reset", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device} = state;
@@ -5919,31 +6078,21 @@ test("Essential Combined Mode motor setup tries every verified advertised candid
     `first verified motor Combined Mode candidate: ${JSON.stringify({state: positionState, writes: device.writes.filter(message => message[2] === 0x41 || message[2] === 0x42)})}`);
   assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 2, 1]);
   const firstSetup = positionState.combinedSetup;
-
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  device.rx.writeValueWithoutResponse = async packet => {
-    await originalWrite(packet);
-    const message = device.writes.at(-1);
-    if (message[2] === 0x41 && message[4] === 3) {
-      device.emitLWP3([10, 0, 0x47, ...message.slice(3, 10)]);
-    }
-  };
-  await router._failCombinedPositionMode(
-    "A", positionState, firstSetup, new Error("reject preferred three-mode candidate")
-  );
-  await waitUntil(() => positionState.combinedSetup?.attemptKey === "0:3,2",
-    "second advertised motor Combined Mode candidate");
-  assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 2]);
-  assert.deepEqual(Array.from(positionState.combinedAttemptedCandidates), ["0:3,2,1"]);
-  const secondSetup = positionState.combinedSetup;
-
-  await router._failCombinedPositionMode(
-    "A", positionState, secondSetup, new Error("reject two-mode candidate")
-  );
-  await waitUntil(() => positionState.combinedSetup?.attemptKey === "0:3,1",
-    "third advertised motor Combined Mode candidate");
-  assert.deepEqual(Array.from(positionState.combinedSetup.modes), [3, 1]);
+  assert.ok(firstSetup.lockRequested, "the first candidate has requested the setup lock");
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x02
+  ), "initial lock request is on the wire");
+  const acknowledgeLock = autoRespondEssentialCombinedSetup(state, {rejectSetResponses: 2});
+  acknowledgeLock();
+  await waitUntil(() => positionState.combinedStatus === "ready",
+    "the third advertised candidate becomes active after two acknowledged resets");
   assert.deepEqual(Array.from(positionState.combinedAttemptedCandidates), ["0:3,2,1", "0:3,2"]);
+  assert.deepEqual(Array.from(positionState.combinedModes), [3, 1]);
+  const combinedFrames = device.writes.filter(message => message[2] === 0x42);
+  assert.equal(combinedFrames.filter(message => message[4] === 0x06).length, 2,
+    "each rejected but acknowledged candidate is reset before trying the next one");
+  assert.equal(positionState.attachmentId, router._devices.A.attachmentId,
+    "candidate recovery remains bound to the same attached motor");
 });
 test("Essential switches to verified mode-2 POS on demand and reset restores APOS", async () => {
   const state = setup({ hubKind: "essential" });
@@ -6385,6 +6534,177 @@ test("Essential UI and Scratch consume the same color notification cache", async
     "reporters issue no value read requests");
 });
 
+test("Essential varying delta-zero samples do not prove a continuous stationary stream", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext, clock, runtime} = state;
+  const api = runtime.brickwrightSpikePrimeControl;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorModeMetadata(state, 0, 0);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ), "COLOR notification setup");
+  const modeRequest = device.writes.filter(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ).at(-1);
+  assert.equal(modeRequest[5], 0, "the input format requests zero-delta live notifications");
+  await acknowledgeEssentialColorMode(state, 0, 0);
+
+  for (const color of [1, 3, 4, 7]) {
+    if (color !== 1) clock.advance(100);
+    device.emitLWP3([5, 0, 0x45, 0, color]);
+    await tick();
+  }
+  const reading = ext._peripheral.portValues.A;
+  const receivedAt = reading.colorReceivedAt;
+  assert.equal(ext.getColor({PORT: "A"}), 7);
+  assert.equal(ext._peripheral.isSensorReadingUsable("A", reading, "color", receivedAt), true);
+  assert.equal(api.isSensorReadingUsable("A", reading, "color", receivedAt), true,
+    "the UI API shares the same active measurement-validity decision as Scratch");
+  assert.equal(api.getState().portSensors.A.color, 7);
+  assert.equal(reading.sensorTelemetry.measurements.color.continuous, false,
+    "varying values alone do not prove that this mode sends unchanged samples");
+
+  clock.advance(1001);
+  assert.equal(ext.getColor({PORT: "A"}), 7,
+    "silence after changing samples does not erase a possibly change-triggered static value");
+  assert.equal(ext._peripheral.isSensorReadingUsable("A", reading, "color", receivedAt), true);
+  assert.equal(api.isSensorReadingUsable("A", reading, "color", receivedAt), true);
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, 0,
+    "silence detection does not send periodic sensor-value reads");
+});
+
+test("Essential repeated delta-zero samples confirm a continuous stream and detect its loss", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext, clock, runtime} = state;
+  const api = runtime.brickwrightSpikePrimeControl;
+  device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+  await tick();
+  emitEssentialColorModeMetadata(state, 0, 0);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x41 && message[3] === 0 && message[4] === 0
+  ), "COLOR notification setup");
+  await acknowledgeEssentialColorMode(state, 0, 0);
+
+  for (let sample = 0; sample < 4; sample++) {
+    if (sample > 0) clock.advance(100);
+    device.emitLWP3([5, 0, 0x45, 0, 7]);
+    await tick();
+  }
+  const reading = ext._peripheral.portValues.A;
+  const receivedAt = reading.colorReceivedAt;
+  assert.equal(reading.sensorTelemetry.measurements.color.continuous, true,
+    "repeated equal-valued notifications establish continuous delivery");
+  assert.equal(ext.getColor({PORT: "A"}), 7);
+  assert.equal(api.getState().portSensors.A.color, 7);
+
+  clock.advance(1001);
+  assert.equal(ext.getColor({PORT: "A"}), "",
+    "a confirmed continuous notification stream becomes invalid after silence");
+  assert.equal(ext._peripheral.isSensorReadingUsable("A", reading, "color", receivedAt), false);
+  assert.equal(api.isSensorReadingUsable("A", reading, "color", receivedAt), false);
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length, 0,
+    "stream health detection never falls back to periodic value reads");
+});
+
+test("Essential decodes two 100 Hz spontaneous streams without polling or drops", async () => {
+  const state = setup({hubKind: "essential"});
+  await connectEssential(state);
+  const {device, ext, clock, runtime} = state;
+  const api = runtime.brickwrightSpikePrimeControl;
+  const cpuBefore = process.cpuUsage();
+  const memoryBefore = process.memoryUsage().heapUsed;
+  const serviceTimesMs = [];
+  for (const portId of [0, 1]) {
+    device.emitLWP3([7, 0, 0x04, portId, 0x01, 0x3d, 0]);
+    await tick();
+    emitEssentialColorModeMetadata(state, portId, 0);
+    await tick();
+    await waitUntil(() => device.writes.some(message =>
+      message[2] === 0x41 && message[3] === portId && message[4] === 0
+    ), `port ${portId} COLOR notification setup`);
+    await acknowledgeEssentialColorMode(state, portId, 0);
+    const startedAt = performance.now();
+    device.emitLWP3([5, 0, 0x45, portId, 1]);
+    serviceTimesMs.push(performance.now() - startedAt);
+    await tick();
+    const firstColor = ext.getColor({PORT: portId === 0 ? "A" : "B"});
+    assert.equal(typeof firstColor, "number", `port ${portId} publishes its first valid spontaneous sample`);
+  }
+
+  const readsBefore = device.writes.filter(message =>
+    message[2] === 0x21 && message[4] === 0
+  ).length;
+  const notificationsPerPort = 1000;
+  const validColorIds = [1, 3, 4, 5, 7, 9, 10, 0];
+  for (let sample = 1; sample < notificationsPerPort; sample++) {
+    // Model two independent 100 Hz sensor streams over ten seconds. Values
+    // pass through the FakeHub's real LWP3 notification decoder.
+    clock.advance(10);
+    for (const portId of [0, 1]) {
+      const startedAt = performance.now();
+      device.emitLWP3([5, 0, 0x45, portId, validColorIds[sample % validColorIds.length]]);
+      serviceTimesMs.push(performance.now() - startedAt);
+    }
+    if (sample % 100 === 0) {
+      // Exercise both consumers while notifications continue to arrive.
+      assert.equal(typeof ext.getColor({PORT: "A"}), "number");
+      assert.equal(typeof api.getState().portSensors.B.color, "number");
+    }
+  }
+  const cpu = process.cpuUsage(cpuBefore);
+  const memoryDelta = process.memoryUsage().heapUsed - memoryBefore;
+  const sortedServiceTimes = [...serviceTimesMs].sort((a, b) => a - b);
+  const percentile = fraction => sortedServiceTimes[
+    Math.min(sortedServiceTimes.length - 1, Math.ceil(sortedServiceTimes.length * fraction) - 1)
+  ];
+  const summaries = ["A", "B"].map(port => {
+    const reading = ext._peripheral.portValues[port];
+    const stream = ext._peripheral._essential._notificationStreams[port];
+    return {
+      port,
+      samples: reading.sensorTelemetry.measurements.color.samplesReceived,
+      streamSamples: stream.samplesReceived,
+      sampleGaps: reading.sensorTelemetry.measurements.color.sampleGapCount,
+      reporterValue: ext.getColor({PORT: port}),
+      uiValue: api.getState().portSensors[port].color,
+    };
+  });
+
+  assert.deepEqual(summaries.map(({samples, streamSamples, sampleGaps}) =>
+    ({samples, streamSamples, sampleGaps})), [
+    {samples: 1000, streamSamples: 1000, sampleGaps: 0},
+    {samples: 1000, streamSamples: 1000, sampleGaps: 0},
+  ], "every independent synthetic notification is decoded exactly once");
+  assert.deepEqual(summaries.map(({reporterValue, uiValue}) => reporterValue),
+    summaries.map(({uiValue}) => uiValue), "Scratch and UI share each latest decoded sample");
+  assert.equal(device.writes.filter(message => message[2] === 0x21 && message[4] === 0).length,
+    readsBefore, "the ten-second synthetic stream causes no periodic sensor reads");
+
+  const elapsedMs = serviceTimesMs.reduce((sum, value) => sum + value, 0);
+  console.log("SPIKE_SYNTHETIC_LOAD " + JSON.stringify({
+    source: "FakeHub LWP3 notifications; not a physical BLE throughput result",
+    nominalHzPerPort: 100,
+    durationMs: notificationsPerPort * 10,
+    inputs: notificationsPerPort * 2,
+    accepted: summaries.reduce((sum, item) => sum + item.samples, 0),
+    sampleGaps: summaries.reduce((sum, item) => sum + item.sampleGaps, 0),
+    decodeService: {
+      averageMs: elapsedMs / serviceTimesMs.length,
+      medianMs: percentile(0.5),
+      p95Ms: percentile(0.95),
+      maxMs: sortedServiceTimes.at(-1),
+    },
+    processCpuMs: (cpu.user + cpu.system) / 1000,
+    heapDeltaBytes: memoryDelta,
+    periodicReadRequests: device.writes.filter(message =>
+      message[2] === 0x21 && message[4] === 0
+    ).length - readsBefore,
+  }));
+});
+
 test("Essential color Combined Mode follows the advertised mask and preserves delta values", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
@@ -6419,6 +6739,8 @@ test("Essential color Combined Mode follows the advertised mask and preserves de
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
   ).at(-1);
   assert.deepEqual(combineRequest.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
+  // The combined pointer is not active until the SetCombination 0x48 arrives.
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x3f, 0x00]);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x03
   ), "Combined Mode unlock");
@@ -6451,7 +6773,7 @@ test("Essential color Combined Mode follows the advertised mask and preserves de
   assert.equal(ext.getColorRGB({PORT: "A", CHANNEL: "green"}), 200);
 });
 
-test("Essential color Combined Mode retries the next verified advertised candidate", async () => {
+test("Essential color Combined Mode retries only after the rejected candidate is reset", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
   const {device, ext} = state;
@@ -6465,23 +6787,17 @@ test("Essential color Combined Mode retries the next verified advertised candida
   const colorState = router._devices.A.colorModes;
   await waitUntil(() => colorState.combinedSetup, "first color Combined Mode candidate");
   assert.deepEqual(Array.from(colorState.combinedSetup.modes), [0, 1, 5]);
-  const firstSetup = colorState.combinedSetup;
-
-  const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
-  device.rx.writeValueWithoutResponse = async packet => {
-    await originalWrite(packet);
-    const message = device.writes.at(-1);
-    if (message[2] === 0x41 && message[4] === 0) {
-      device.emitLWP3([10, 0, 0x47, ...message.slice(3, 10)]);
-    }
-  };
-  await router._failCombinedColorMode(
-    "A", colorState, firstSetup, new Error("reject preferred RGB combination")
-  );
-  await waitUntil(() => colorState.combinedSetup?.attemptKey === "0:0,1",
-    "second color Combined Mode candidate");
-  assert.deepEqual(Array.from(colorState.combinedSetup.modes), [0, 1]);
+  await waitUntil(() => device.writes.some(message =>
+    message[2] === 0x42 && message[3] === 0 && message[4] === 0x02
+  ), "color lock request is on the wire");
+  const acknowledgeLock = autoRespondEssentialCombinedSetup(state, {rejectSetResponses: 1});
+  acknowledgeLock();
+  await waitUntil(() => colorState.combinedStatus === "ready",
+    "the second advertised color candidate becomes active after a confirmed reset");
   assert.deepEqual(Array.from(colorState.combinedAttemptedCandidates), ["0:0,1,5"]);
+  assert.deepEqual(Array.from(colorState.combinedModes), [0, 1]);
+  assert.equal(device.writes.filter(message => message[2] === 0x42 && message[4] === 0x06).length, 1,
+    "the rejected RGB candidate is reset before falling back to the advertised two-mode group");
 });
 
 test("Essential reassembles fragmented LWP3 frames and processes multiple frames from one notification", async () => {
@@ -6899,6 +7215,7 @@ test("Essential Combined Mode streams color, reflection, and exact RGB I data to
     message[2] === 0x42 && message[3] === portId && message[4] === 0x01
   ).at(-1);
   assert.deepEqual(combinedSetup.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
+  device.emitLWP3([7, 0, 0x48, portId, 0x00, 0x3f, 0x00]);
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x42 && message[3] === portId && message[4] === 0x03
   ), "Combined Mode unlock sent");
