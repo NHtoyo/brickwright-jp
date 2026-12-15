@@ -436,7 +436,7 @@
       getPosition: "[PORT] position",
       getRelativePosition: "[PORT] relative position",
       getAbsolutePosition: "[PORT] absolute position",
-      getSpeed: "[PORT] speed (deg/s)",
+      getSpeed: "[PORT] speed [UNIT]",
       resetMotorPosition: "reset [PORT] motor position to [POSITION]",
       // Display
       displayText: "write [TEXT]",
@@ -848,7 +848,7 @@
       getPosition: "[PORT] 位置",
       getRelativePosition: "[PORT] 相対位置",
       getAbsolutePosition: "[PORT] 絶対角度",
-      getSpeed: "[PORT] モーターの回転速度（度/秒）",
+      getSpeed: "[PORT] モーターの回転速度 [UNIT]",
       resetMotorPosition: "[PORT] モーターの角度を [POSITION] 度に設定する",
       displayImage: "ハブのLEDライトマトリクスに [MATRIX] を表示する",
       displayPattern:
@@ -1025,7 +1025,7 @@
       getPosition: "[PORT] Position",
       getRelativePosition: "[PORT] relative Position",
       getAbsolutePosition: "[PORT] absolute Position",
-      getSpeed: "[PORT] Geschwindigkeit (Grad/s)",
+      getSpeed: "[PORT] Geschwindigkeit [UNIT]",
       resetMotorPosition: "setze [PORT] Motorposition auf [POSITION] zurück",
       // Display
       displayText: "schreibe [TEXT]",
@@ -1146,6 +1146,7 @@
       motorStartPower: "[PORT] démarrer moteur à [POWER] % de puissance",
       getPosition: "[PORT] position",
       getRelativePosition: "position du moteur [PORT]",
+      getSpeed: "vitesse du moteur [PORT] [UNIT]",
       startMotor: "démarrer moteur [PORT] à [SPEED]%",
       stopMotor: "arrêter moteur [PORT] avec [ACTION]",
       displayText: "écrire [TEXT]",
@@ -1433,6 +1434,7 @@
       "unit.mm": "mm",
       "unit.inches": "inches",
       "unit.percent": "%",
+      "unit.degreesPerSecond": "deg/s",
       "color.red": "Red",
       "color.green": "Green",
       "color.blue": "Blue",
@@ -1518,6 +1520,14 @@
       "pattern.frame": "frame",
       "pattern.spiral": "spiral",
     },
+    de: {
+      "unit.percent": "%",
+      "unit.degreesPerSecond": "°/s",
+    },
+    fr: {
+      "unit.percent": "%",
+      "unit.degreesPerSecond": "°/s",
+    },
     ja: {
       "unit.rotations": "回転",
       "unit.degrees": "度",
@@ -1526,6 +1536,7 @@
       "unit.mm": "mm",
       "unit.inches": "インチ",
       "unit.percent": "%",
+      "unit.degreesPerSecond": "度/秒",
       "color.red": "赤",
       "color.green": "緑",
       "color.blue": "青",
@@ -2270,6 +2281,31 @@
     return `${(majorMinor >> 4) & 0x07}.${majorMinor & 0x0f}.${bugfix}.${build}`;
   };
 
+  const SPIKE3_CONTROLLER_VERSION = 5;
+  const SPIKE3_CONTROLLER_VERSION_STRING =
+    `brickwright-spike-controller/${SPIKE3_CONTROLLER_VERSION}`;
+  const SPIKE3_CONTROLLER_FEATURE_VERSIONS = Object.freeze({
+    relativePosition: Object.freeze([3, 4, 5]),
+    motorRamps: Object.freeze([3, 4, 5]),
+    yawFace: Object.freeze([3, 4, 5]),
+    explicitMotorAnglePath: Object.freeze([2, 3, 4, 5]),
+  });
+  const parseSpike3ControllerVersion = version => {
+    const match = /^brickwright-spike-controller\/(\d+)$/.exec(String(version || ""));
+    if (!match) return null;
+    const parsed = Number(match[1]);
+    return Number.isInteger(parsed) && parsed >= 1 && parsed <= SPIKE3_CONTROLLER_VERSION
+      ? parsed
+      : null;
+  };
+  const spike3ControllerSupports = (version, feature) => {
+    const parsed = parseSpike3ControllerVersion(
+      typeof version === "number" ? `brickwright-spike-controller/${version}` : version
+    );
+    return parsed !== null &&
+      (SPIKE3_CONTROLLER_FEATURE_VERSIONS[feature] || []).includes(parsed);
+  };
+
   // The wire protocol only carries TunnelMessage payloads; it does not define
   // their meaning. This allow-listed controller is uploaded as a hub program
   // and is the interpreter for Brickwright's private JSON command protocol.
@@ -2342,7 +2378,7 @@ except ImportError:
         os = None
 
 CONTROLLER_PROTOCOL = "brickwright-spike-controller"
-CONTROLLER_VERSION = 5
+CONTROLLER_VERSION = ${SPIKE3_CONTROLLER_VERSION}
 MAX_QUEUE = 32
 MAX_VELOCITY = 1110
 HEARTBEAT_TIMEOUT_MS = 3000
@@ -6980,9 +7016,7 @@ continuous_sensor_loop()
       } catch (error) {
         return Promise.reject(error);
       }
-      const controllerVersion = Number(
-        String(this._controllerVersion || "").split("/").pop()
-      );
+      const controllerVersion = parseSpike3ControllerVersion(this._controllerVersion);
       const acceleration = Number(p.acceleration ?? 1000);
       const deceleration = Number(p.deceleration ?? acceleration);
       if (![acceleration, deceleration].every((value) =>
@@ -6990,13 +7024,13 @@ continuous_sensor_loop()
       )) {
         return Promise.reject(this._unsupportedError("motor ramps must be integers from 1 to 10000"));
       }
-      const rampFields = controllerVersion >= 3
+      const rampFields = spike3ControllerSupports(controllerVersion, "motorRamps")
         ? {acceleration, deceleration}
         : {};
-      const requireControllerV3 = (feature) => {
-        if (controllerVersion >= 3) return null;
+      const requireControllerCapability = (featureLabel, capability) => {
+        if (spike3ControllerSupports(controllerVersion, capability)) return null;
         const error = Object.assign(
-          new Error(`${feature} requires Brickwright SPIKE controller version 3`),
+          new Error(`${featureLabel} requires Brickwright SPIKE controller version 3`),
           {code: "ERR_CONTROLLER_UPDATE_REQUIRED"}
         );
         return error;
@@ -7010,7 +7044,7 @@ continuous_sensor_loop()
             port,
             velocity: velocity(p.speed, port),
             stop_mode: stopMode,
-            ...(controllerVersion >= 3 ? {acceleration} : {}),
+            ...(spike3ControllerSupports(controllerVersion, "motorRamps") ? {acceleration} : {}),
           });
         case "scratch.motor_stop":
           return this._sendTunnelJSON({
@@ -7066,10 +7100,7 @@ continuous_sensor_loop()
               this._unsupportedError("motor target position must be numeric")
             );
           }
-          if (
-            this._controllerVersion === "brickwright-spike-controller/1" &&
-            path !== "shortest"
-          ) {
+          if (controllerVersion === 1 && path !== "shortest") {
             return Promise.reject(
               Object.assign(
                 new Error(
@@ -7079,10 +7110,9 @@ continuous_sensor_loop()
               )
             );
           }
-          const controllerVersion = Number(
-            String(this._controllerVersion || "").split("/").pop()
-          );
-          if (![1, 2, 3, 4].includes(controllerVersion)) {
+          if (controllerVersion === null ||
+            (controllerVersion !== 1 &&
+              !spike3ControllerSupports(controllerVersion, "explicitMotorAnglePath"))) {
             return Promise.reject(
               Object.assign(
                 new Error("SPIKE controller version is not verified"),
@@ -7101,7 +7131,7 @@ continuous_sensor_loop()
           });
         }
         case "scratch.motor_run_relative_position": {
-          const error = requireControllerV3("Relative motor position");
+          const error = requireControllerCapability("Relative motor position", "relativePosition");
           if (error) return Promise.reject(error);
           const position = Number(p.position);
           if (!Number.isFinite(position)) {
@@ -7213,7 +7243,7 @@ continuous_sensor_loop()
             ),
           });
         case "scratch.motion_set_yaw_face": {
-          const error = requireControllerV3("Changing the yaw reference face");
+          const error = requireControllerCapability("Changing the yaw reference face", "yawFace");
           if (error) return Promise.reject(error);
           const face = String(p.face || "").toLowerCase();
           if (!["top", "front", "right", "bottom", "back", "left"].includes(face)) {
@@ -7235,7 +7265,7 @@ continuous_sensor_loop()
               Math.min(100, Math.round(Number(p.steering) || 0))
             ),
             velocity: this._pairVelocityForPercent(p.speed),
-            ...(controllerVersion >= 3 ? {acceleration} : {}),
+            ...(spike3ControllerSupports(controllerVersion, "motorRamps") ? {acceleration} : {}),
           });
         case "scratch.motor_pair_move_degrees":
           return this._sendTunnelJSON({
@@ -7266,7 +7296,7 @@ continuous_sensor_loop()
             cmd: "motor_pair.move_tank",
             left_velocity: velocity(p.left_speed, this._movementMotors[0]),
             right_velocity: velocity(p.right_speed, this._movementMotors[1]),
-            ...(controllerVersion >= 3 ? {acceleration} : {}),
+            ...(spike3ControllerSupports(controllerVersion, "motorRamps") ? {acceleration} : {}),
           });
         case "scratch.motor_pair_move_tank_degrees":
           return this._sendTunnelJSON({
@@ -7630,12 +7660,12 @@ continuous_sensor_loop()
         throw this._unsupportedError(
           `unsupported controller command ${commandName}`
         );
-      const controllerVersion = Number(
-        String(this._controllerVersion || "").split("/").pop()
-      );
+      const controllerVersion = parseSpike3ControllerVersion(this._controllerVersion);
       if (
         ["motor.run_relative_target", "motion.set_yaw_face"].includes(commandName) &&
-        controllerVersion < 3
+        !spike3ControllerSupports(controllerVersion, commandName === "motion.set_yaw_face"
+          ? "yawFace"
+          : "relativePosition")
       ) {
         throw Object.assign(
           new Error(`${commandName} requires Brickwright SPIKE controller version 3`),
@@ -7662,11 +7692,19 @@ continuous_sensor_loop()
             }
             continue;
           }
-          if (![2, 3, 4, 5].includes(controllerVersion) || !MOTOR_ANGLE_PATHS.has(value)) {
+          if (!spike3ControllerSupports(controllerVersion, "explicitMotorAnglePath") ||
+            !MOTOR_ANGLE_PATHS.has(value)) {
             throw this._unsupportedError(`unsupported motor path ${value}`);
           }
         }
-        if (["acceleration", "deceleration", "face"].includes(key) && controllerVersion < 3) {
+        if (["acceleration", "deceleration"].includes(key) &&
+          !spike3ControllerSupports(controllerVersion, "motorRamps")) {
+          throw Object.assign(
+            new Error(`${key} requires Brickwright SPIKE controller version 3`),
+            {code: "ERR_CONTROLLER_UPDATE_REQUIRED"}
+          );
+        }
+        if (key === "face" && !spike3ControllerSupports(controllerVersion, "yawFace")) {
           throw Object.assign(
             new Error(`${key} requires Brickwright SPIKE controller version 3`),
             {code: "ERR_CONTROLLER_UPDATE_REQUIRED"}
@@ -13421,7 +13459,6 @@ continuous_sensor_loop()
       setup.lockRequested = true;
       await this._send([5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED, portId, 0x02]);
       await lockAck;
-      setup.locked = true;
       if (!isCurrent()) throw new Error("color sensor changed during combined setup");
       for (const mode of setup.modes) {
         await this._sendCombinedSingleMode(port, mode, state, setup);
@@ -13433,16 +13470,12 @@ continuous_sensor_loop()
         portId, 0x01, setup.comboIndex, ...setup.entries,
       ];
       const expectedPointer = (1 << setup.entries.length) - 1;
-      const setAck = this._waitForCombinedFormatAck(
-        port, state, setup, "set",
-        (pointer, index, multiUpdate, control) =>
-          pointer === expectedPointer && index === setup.comboIndex &&
-          !multiUpdate && (control & 0x70) === 0
-      );
+      setup.expectedPointer = expectedPointer;
       setup.combinationSent = true;
       await this._send(setMessage);
-      await setAck;
-      setup.combinationAcknowledged = true;
+      if (setup.setRejectedAck) {
+        throw new Error("Combined Mode combination registration was rejected");
+      }
       if (!isCurrent()) throw new Error("color sensor changed during combined setup");
       setup.stage = "unlocking";
       const unlockAck = this._waitForCombinedFormatAck(
@@ -13452,7 +13485,6 @@ continuous_sensor_loop()
       );
       await this._send([5, 0, LWP3.PORT_INPUT_FORMAT_SETUP_COMBINED, portId, 0x03]);
       await unlockAck;
-      setup.locked = false;
       if (!isCurrent()) throw new Error("color sensor changed during combined setup");
       setup.stage = "ready";
       state.activeModes = [...setup.modes];
@@ -14960,10 +14992,8 @@ continuous_sensor_loop()
         0x02,
       ]);
       await lockAck;
-      setup.locked = true;
       if (this._devices[port]?.attachmentId !== state.attachmentId)
         throw new Error("motor detached during combined setup");
-      setup.locked = true;
 
       for (const mode of setup.modes) {
         await this._sendCombinedSingleMode(port, mode, state, setup);
@@ -14977,15 +15007,7 @@ continuous_sensor_loop()
       if (this._devices[port]?.attachmentId !== state.attachmentId)
         throw new Error("motor detached during combined setup");
       const expectedPointer = (1 << setup.entries.length) - 1;
-      const setAck = this._waitForCombinedFormatAck(
-        port,
-        state,
-        setup,
-        "set",
-        (pointer, index, multiUpdate, control) =>
-          pointer === expectedPointer && index === setup.comboIndex &&
-          !multiUpdate && (control & 0x70) === 0
-      );
+      setup.expectedPointer = expectedPointer;
       setup.combinationSent = true;
       await this._send([
         6 + setup.entries.length,
@@ -14996,8 +15018,9 @@ continuous_sensor_loop()
         setup.comboIndex,
         ...setup.entries,
       ]);
-      await setAck;
-      setup.combinationAcknowledged = true;
+      if (setup.setRejectedAck) {
+        throw new Error("Combined Mode combination registration was rejected");
+      }
       if (this._devices[port]?.attachmentId !== state.attachmentId)
         throw new Error("motor detached during combined setup");
 
@@ -15023,9 +15046,10 @@ continuous_sensor_loop()
         0x03,
       ]);
       await unlockAck;
-      setup.locked = false;
-      if (this._devices[port]?.attachmentId !== state.attachmentId)
-        throw new Error("motor detached during combined setup");
+      if (this._devices[port]?.attachmentId !== state.attachmentId ||
+          this._motorPositionModes[port] !== state || state.combinedSetup !== setup) {
+        throw new Error("motor attachment changed during combined setup");
+      }
 
       setup.stage = "ready";
       state.positionStreamMode = setup.modes.includes(2)
@@ -15116,11 +15140,11 @@ continuous_sensor_loop()
       const index = control & 0x0f;
       const multiUpdate = Boolean(control & 0x80);
       const pointer = message[5] | (message[6] << 8);
-      const waiter = state.combinedSetup?.ackWaiter;
-      if (!waiter) return;
+      const setup = state.combinedSetup;
+      const waiter = setup?.ackWaiter;
       const receivedAt = Date.now();
       const ack = {
-        phase: waiter.phase,
+        phase: waiter?.phase || "unsolicited",
         pointer,
         index,
         multiUpdate,
@@ -15128,15 +15152,50 @@ continuous_sensor_loop()
         receivedAt,
       };
       state.lastCombinedAck = ack;
-      state.combinedSetup.lastCombinedAck = ack;
+      if (setup) setup.lastCombinedAck = ack;
+      const matchesSetResponse = setup?.combinationSent === true &&
+        (!waiter || waiter.phase === "unlock") &&
+        pointer === setup.expectedPointer && index === setup.comboIndex &&
+        !multiUpdate;
+      if (matchesSetResponse) {
+        if ((control & 0x70) === 0) {
+          // The set-combination reply may be omitted or arrive after the unlock
+          // request. Record it if present, but do not require it or let it settle
+          // the final unlock waiter.
+          ack.phase = "set-optional";
+          setup.optionalSetAckCount = (setup.optionalSetAckCount || 0) + 1;
+          setup.lastOptionalSetAckAt = receivedAt;
+        } else {
+          ack.phase = "set-rejected";
+          setup.setRejectedAck = ack;
+          if (waiter?.phase === "unlock") {
+            waiter.reject(Object.assign(
+              new Error("LWP3 Combined Mode registration was rejected"),
+              {ack}
+            ));
+          }
+        }
+        return;
+      }
+      if (!waiter) return;
       if (waiter.predicate(pointer, index, multiUpdate, control)) {
+        if (setup) {
+          if (waiter.phase === "lock") setup.locked = true;
+          if (waiter.phase === "unlock") {
+            setup.combinationAcknowledged = true;
+            setup.locked = false;
+          }
+        }
         waiter.resolve(ack);
-      } else {
+      } else if (
+        (index === (waiter.phase === "lock" ? 0 : setup?.comboIndex) &&
+          (control & 0x70) !== 0)
+      ) {
         waiter.reject(Object.assign(
           new Error(`LWP3 combined ${waiter.phase} acknowledgement did not match the requested state`),
           {ack}
         ));
-      }
+      } else if (setup) setup.ignoredAckCount = (setup.ignoredAckCount || 0) + 1;
     }
 
     _handlePortValueCombined(message) {
@@ -21063,7 +21122,7 @@ continuous_sensor_loop()
         if (
           hub._controllerReady &&
           runningSlot === 0 &&
-          hub._controllerVersion === "brickwright-spike-controller/5"
+          hub._controllerVersion === SPIKE3_CONTROLLER_VERSION_STRING
         ) {
           this._writeControllerSlot(0, deviceId || undefined);
           hub._recordDiagnosticEvent("internal-controller-reused", {
@@ -21117,7 +21176,7 @@ continuous_sensor_loop()
                 code: "ERR_CONTROLLER_NOT_READY",
               });
             }
-            if (hub._controllerVersion !== "brickwright-spike-controller/5") {
+            if (hub._controllerVersion !== SPIKE3_CONTROLLER_VERSION_STRING) {
               throw Object.assign(
                 new Error("The saved Brickwright controller must be updated"),
                 { code: "ERR_CONTROLLER_UPDATE_REQUIRED" }
@@ -21156,7 +21215,7 @@ continuous_sensor_loop()
         assertCurrent();
         if (
           hub._controllerReady &&
-          hub._controllerVersion !== "brickwright-spike-controller/5" &&
+          hub._controllerVersion !== SPIKE3_CONTROLLER_VERSION_STRING &&
           savedSlot === 0 &&
           runningSlot === null
         ) {
@@ -22482,6 +22541,11 @@ continuous_sensor_loop()
                 menu: "PORT",
                 defaultValue: "A",
               },
+              UNIT: {
+                type: ArgumentType.STRING,
+                menu: "SPEED_UNIT",
+                defaultValue: "percent",
+              },
             },
           },
           {
@@ -23314,6 +23378,13 @@ continuous_sensor_loop()
               menuItem("unit.mm", "mm"),
               menuItem("unit.inches", "in"),
               menuItem("unit.percent", "%"),
+            ],
+          },
+          SPEED_UNIT: {
+            acceptReporters: false,
+            items: [
+              menuItem("unit.percent", "percent"),
+              menuItem("unit.degreesPerSecond", "degrees_per_second"),
             ],
           },
           MULTIPLE_PORT: {
@@ -24445,11 +24516,16 @@ continuous_sensor_loop()
       const value = Number.isFinite(altData?.speed)
         ? altData
         : this._peripheral.portValues[port];
-      if (typeof value?.speed !== "number") return "";
-      if (value.speedDerived === true) return Math.round(value.speed);
+      if (!Number.isFinite(value?.speed) || value.speedDerived === true) return "";
+      // Projects saved before UNIT existed keep the old reporter behavior.
+      const unit = typeof args?.UNIT === "undefined"
+        ? "degrees_per_second"
+        : Cast.toString(args.UNIT);
+      if (unit === "percent") return value.speed;
+      if (unit !== "degrees_per_second") return "";
       const maximum = SPIKE3_MOTOR_MAX_VELOCITY[value.motorType];
       if (!maximum) return "";
-      return Math.round((value.speed * maximum) / 100);
+      return (value.speed * maximum) / 100;
     }
 
     resetMotorPosition(args) {

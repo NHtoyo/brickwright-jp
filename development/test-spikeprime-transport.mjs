@@ -858,6 +858,7 @@ function autoRespondEssentialCombinedSetup(state, {rejectSetResponses = 0} = {})
   const {device} = state;
   const originalWrite = device.rx.writeValueWithoutResponse.bind(device.rx);
   let rejectedSetResponses = 0;
+  let rejectCurrentRegistration = false;
   let lastAck = {pointer: 0, index: 0};
   device.rx.writeValueWithoutResponse = async packet => {
     await originalWrite(packet);
@@ -875,19 +876,18 @@ function autoRespondEssentialCombinedSetup(state, {rejectSetResponses = 0} = {})
     } else if (subcommand === 0x01) {
       const expectedPointer = (1 << (message[0] - 6)) - 1;
       const index = message[5];
-      const reject = rejectedSetResponses < rejectSetResponses;
-      if (reject) rejectedSetResponses += 1;
-      const pointer = reject ? expectedPointer & (expectedPointer - 1) : expectedPointer;
-      lastAck = {pointer, index};
-      device.emitLWP3([
-        7, 0, 0x48, port, index,
-        pointer & 0xff, (pointer >> 8) & 0xff,
-      ]);
+      rejectCurrentRegistration = rejectedSetResponses < rejectSetResponses;
+      if (rejectCurrentRegistration) rejectedSetResponses += 1;
+      lastAck = {pointer: expectedPointer, index};
     } else if (subcommand === 0x03) {
+      const control = rejectCurrentRegistration
+        ? lastAck.index | 0x10
+        : 0x80 | lastAck.index;
       device.emitLWP3([
-        7, 0, 0x48, port, 0x80 | lastAck.index,
+        7, 0, 0x48, port, control,
         lastAck.pointer & 0xff, (lastAck.pointer >> 8) & 0xff,
       ]);
+      rejectCurrentRegistration = false;
     } else if (subcommand === 0x04) {
       device.emitLWP3([
         7, 0, 0x48, port, lastAck.index,
@@ -1667,6 +1667,55 @@ test("Prime getPosition uses signed APOS while speed remains a hub percentage", 
   assert.equal(state.ext.getPosition({ PORT: "A" }), 323);
   assert.equal(state.ext.getRelativePosition({ PORT: "A" }), -123456);
   assert.equal(state.ext.getSpeed({ PORT: "A" }), -126);
+});
+
+test("motor speed reporter selects raw percent or unrounded degrees per second", async () => {
+  const state = setup();
+  await connect(state);
+  const {device, ext} = state;
+  const block = ext.getInfo().blocks.find(item => item.opcode === "getSpeed");
+  assert.equal(block.arguments.UNIT.defaultValue, "percent");
+  assert.equal(block.arguments.UNIT.menu, "SPEED_UNIT");
+  const writesBeforeUnits = device.writes.length;
+
+  for (const [motorType, percent, degreesPerSecond] of [
+    [0x41, 50, 330],
+    [0x30, 50, 555],
+    [0x31, 50, 525],
+  ]) {
+    device.tx.emit(packMessage(notification(motorRecord({
+      motorType,
+      speed: percent,
+    }))));
+    assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), percent);
+    assert.equal(ext.getSpeed({PORT: "A", UNIT: "degrees_per_second"}), degreesPerSecond);
+  }
+
+  device.tx.emit(packMessage(notification(motorRecord({motorType: 0x30, speed: -25}))));
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), -25);
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "degrees_per_second"}), -277.5);
+  device.tx.emit(packMessage(notification(motorRecord({motorType: 0x41, speed: 0}))));
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), 0);
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "degrees_per_second"}), 0);
+  assert.equal(device.writes.length, writesBeforeUnits,
+    "changing or reading units causes no additional BLE communication");
+
+  const cached = ext._peripheral.portValues.A;
+  const alternate = ext._peripheral._sensors.motorPositions.A;
+  cached.speedDerived = true;
+  alternate.speedDerived = true;
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), "",
+    "estimated speed is not returned as a measured value");
+  cached.speedDerived = false;
+  alternate.speedDerived = false;
+  cached.speedReceivedAt = null;
+  alternate.speedReceivedAt = null;
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), "",
+    "missing speed data is not presented as zero");
+  cached.speedReceivedAt = Date.now() - 10000;
+  alternate.speedReceivedAt = cached.speedReceivedAt;
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), "",
+    "stale speed data remains invalid");
 });
 
 test("Prime color reports use numeric IDs, reject invalid colors, and retain fresh reflection", async () => {
@@ -6029,11 +6078,15 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x01
   ).at(-1);
   assert.deepEqual(combinedSetup, [9, 0, 0x42, 0, 0x01, 0, 0x30, 0x20, 0x10]);
-  // 0x42 SetCombination has its own 0x48 confirmation before unlock.
-  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x07, 0x00]);
+  // The optional SetCombination reply is absent; the final unlock response
+  // still confirms the configured pointer and Combination Index.
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x42 && message[3] === 0 && message[4] === 0x03
   ), "Combined Mode is unlocked");
+  device.emitLWP3([7, 0, 0x48, 0, 0x00, 0x07, 0x00]);
+  await tick();
+  assert.equal(motorState.combinedSetup.ackWaiter?.phase, "unlock",
+    "a delayed optional SetCombination response cannot settle the final unlock wait");
   device.emitLWP3([7, 0, 0x48, 0, 0x80, 0x07, 0x00]);
   await tick();
 
@@ -6051,7 +6104,10 @@ test("Essential uses advertised APOS POS and SPEED Combined Mode notifications",
   assert.equal(peripheral.portValues.A.speedDerived, false);
   assert.equal(ext.getAbsolutePosition({PORT: "A"}), -123);
   assert.equal(ext.getRelativePosition({PORT: "A"}), 400);
-  assert.equal(ext.getSpeed({PORT: "A"}), -388);
+  assert.equal(ext.getSpeed({PORT: "A"}), -388.5,
+    "legacy projects retain degrees per second without rounding");
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "percent"}), -35);
+  assert.equal(ext.getSpeed({PORT: "A", UNIT: "degrees_per_second"}), -388.5);
 
   // A SPEED-only delta updates that field without clearing APOS or POS.
   device.emitLWP3([7, 0, 0x46, 0, 0x04, 0, 0xec]);
@@ -6705,6 +6761,225 @@ test("Essential decodes two 100 Hz spontaneous streams without polling or drops"
   }));
 });
 
+test("Prime mixed spontaneous notifications sustain the synthetic rate matrix", async () => {
+  const state = setup();
+  await connect(state);
+  const fakeHub = attachFakeControllerHub(state);
+  const hub = state.ext._peripheral._spike3;
+  hub._rateLimiter.reserve = () => 0;
+  fakeHub.running = true;
+  hub._controllerReady = true;
+  hub._controllerVersion = "brickwright-spike-controller/5";
+  hub._diagnostics.controllerStatus = "ready";
+  hub._runningControllerSession = hub._connectionSession;
+  hub._runningControllerSlot = 0;
+  hub._reflectionPortsConfigured = "A:";
+  state.device.tx.emit(packMessage(notification(colorRecord({port: 0, color: 1}))));
+  const sensorReadsBeforeStream = state.device.writes.filter(message =>
+    message[2] === 0x21 && message[4] === 0
+  ).length;
+  const summaries = [];
+  let reflectionSequence = 0;
+  let reflectionSampleSequence = 0;
+
+  for (const sampleRate of [200, 600, 1000, 2000]) {
+    const cpuBefore = process.cpuUsage();
+    const memoryBefore = process.memoryUsage().heapUsed;
+    const serviceTimes = [];
+    const before = JSON.parse(state.ext.getCommunicationDiagnostics());
+    let motorStartPromise = null;
+    let motorStartLatencyMs = null;
+    let maxPendingControllerCommands = 0;
+    for (let sample = 0; sample < sampleRate; sample++) {
+      const port = sampleRate === 200 ? 1 + (sample % 2) : 1 + (sample % 5);
+      const records = [motorRecord({
+        port,
+        absolute: sample % 360,
+        speed: (sample % 101) - 50,
+        position: sample,
+      })];
+      if (sample % 20 === 0) {
+        records.push(imuRecord({
+          yaw: sample % 180,
+          pitch: sample % 90,
+          roll: -(sample % 45),
+          accelerationZ: 1000 + sample,
+        }));
+      }
+      const startedAt = performance.now();
+      state.device.tx.emit(packMessage(notification(bytes(...records))));
+      if (sample % 10 === 0) {
+        reflectionSequence++;
+        reflectionSampleSequence++;
+        state.device.tx.emit(packMessage(controllerReflectionTunnelMessage({
+          sequence: reflectionSequence,
+          hubTick: sample,
+          bootId: 77,
+          generation: hub._reflectionConfigurationGeneration,
+          samples: [[0, sample % 101, sample, reflectionSampleSequence]],
+        })));
+      }
+      if (sample % 100 === 0) {
+        state.runtime.brickwrightSpikePrimeControl.getState();
+        await tick();
+        maxPendingControllerCommands = Math.max(
+          maxPendingControllerCommands, hub._pendingControllerCommands.size
+        );
+      }
+      if (sample === Math.floor(sampleRate / 2)) {
+        const commandStartedAt = performance.now();
+        motorStartPromise = state.ext.motorStart({PORT: "B", DIRECTION: 1}).then(() => {
+          motorStartLatencyMs = performance.now() - commandStartedAt;
+        });
+        maxPendingControllerCommands = Math.max(
+          maxPendingControllerCommands, hub._pendingControllerCommands.size
+        );
+      }
+      serviceTimes.push(performance.now() - startedAt);
+    }
+    await motorStartPromise;
+    const after = JSON.parse(state.ext.getCommunicationDiagnostics());
+    const sorted = [...serviceTimes].sort((a, b) => a - b);
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    const expectedImu = Math.ceil(sampleRate / 20);
+    const expectedReflection = Math.ceil(sampleRate / 10);
+    assert.equal(after.motorNotificationCount - before.motorNotificationCount, sampleRate);
+    assert.equal(after.imuNotificationCount - before.imuNotificationCount, expectedImu);
+    assert.equal(after.reflectionTelemetry.sampleCount - before.reflectionTelemetry.sampleCount,
+      expectedReflection);
+    const sensorReadRequests = state.device.writes.filter(message =>
+      message[2] === 0x21 && message[4] === 0
+    ).length - sensorReadsBeforeStream;
+    assert.equal(sensorReadRequests, 0,
+      "the PC sends no sensor read request during Prime notification processing");
+    const cpu = process.cpuUsage(cpuBefore);
+    const memoryDelta = process.memoryUsage().heapUsed - memoryBefore;
+    summaries.push({
+      sampleRate,
+      acceptedMotorSamples: after.motorNotificationCount - before.motorNotificationCount,
+      acceptedImuSamples: after.imuNotificationCount - before.imuNotificationCount,
+      acceptedReflectionSamples:
+        after.reflectionTelemetry.sampleCount - before.reflectionTelemetry.sampleCount,
+      notificationFrameGaps:
+        after.reflectionTelemetry.frameGapCount - before.reflectionTelemetry.frameGapCount,
+      averageServiceMs: serviceTimes.reduce((sum, value) => sum + value, 0) / serviceTimes.length,
+      medianServiceMs: sorted[Math.floor(sorted.length / 2)],
+      p95ServiceMs: p95,
+      maxServiceMs: sorted.at(-1),
+      processCpuMs: (cpu.user + cpu.system) / 1000,
+      heapDeltaBytes: memoryDelta,
+      heapUsedBytes: process.memoryUsage().heapUsed,
+      maxPendingControllerCommands,
+      mixedMotorCommandResponseLatencyMs: motorStartLatencyMs,
+      periodicSensorReadRequests: sensorReadRequests,
+    });
+  }
+
+  const stopAt = performance.now();
+  await state.ext.motorStop({PORT: "B"});
+  const motorStopLatencyMs = performance.now() - stopAt;
+  assert.deepEqual(fakeHub.actions.slice(-2).map(action => action.cmd), ["motor.run", "motor.stop"]);
+  assert.equal(hub._pendingControllerCommands.size, 0);
+  console.log("SPIKE_PRIME_SYNTHETIC_LOAD " + JSON.stringify({
+    source: "FakeHub decoded BLE notifications; not physical throughput or UI rendering",
+    modeledDurationMsPerRate: 1000,
+    scenarios: summaries,
+    fakeControllerMotorStopLatencyMs: motorStopLatencyMs,
+  }));
+});
+
+test("Essential Single and Combined Mode sustain the synthetic rate matrix without polling", async () => {
+  const rates = [200, 600, 1000, 2000];
+  const summaries = [];
+  for (const modeKind of ["single", "combined"]) {
+    for (const sampleRate of rates) {
+      const state = setup({hubKind: "essential"});
+      await connectEssential(state);
+      const {device, ext, runtime} = state;
+      device.emitLWP3([7, 0, 0x04, 0, 0x01, 0x3d, 0]);
+      await tick();
+      let combinedState = null;
+      if (modeKind === "single") {
+        emitEssentialColorModeMetadata(state, 0, 0);
+        await waitUntil(() => device.writes.some(message =>
+          message[2] === 0x41 && message[3] === 0 && message[4] === 0
+        ), "Essential Single Mode COLOR subscription");
+        await acknowledgeEssentialColorMode(state, 0, 0);
+      } else {
+        emitEssentialColorPortInformation(state, 0, [0x0003]);
+        emitEssentialColorModeMetadata(state, 0, 0);
+        emitEssentialColorModeMetadata(state, 0, 1);
+        combinedState = ext._peripheral._essential._devices.A.colorModes;
+        await waitUntil(() => device.writes.some(message =>
+          message[2] === 0x42 && message[3] === 0 && message[4] === 0x02
+        ), "Essential Combined Mode lock");
+        const acknowledge = autoRespondEssentialCombinedSetup(state);
+        acknowledge();
+        await waitUntil(() => combinedState.combinedStatus === "ready",
+          "Essential Combined Mode receives final unlock acknowledgement");
+        assert.deepEqual(Array.from(combinedState.combinedModes), [0, 1]);
+      }
+
+      const readsBefore = device.writes.filter(message =>
+        message[2] === 0x21 && message[4] === 0
+      ).length;
+      const before = ext._peripheral.portValues.A?.sensorTelemetry?.measurements || {};
+      const beforeColorSamples = before.color?.samplesReceived || 0;
+      const beforeReflectionSamples = before.reflection?.samplesReceived || 0;
+      const serviceTimes = [];
+      const cpuBefore = process.cpuUsage();
+      const memoryBefore = process.memoryUsage().heapUsed;
+      const validColorIds = [0, 1, 3, 4, 5, 7, 9, 10, -1];
+      for (let sample = 0; sample < sampleRate; sample++) {
+        const color = validColorIds[sample % validColorIds.length];
+        const reflection = sample % 101;
+        const startedAt = performance.now();
+        if (modeKind === "single") {
+          device.emitLWP3([5, 0, 0x45, 0, color]);
+        } else {
+          device.emitLWP3([8, 0, 0x46, 0, 0x03, 0, color, reflection]);
+        }
+        if (sample % 100 === 0) {
+          const snapshot = runtime.brickwrightSpikePrimeControl.getState();
+          assert.equal(typeof snapshot.portSensors.A.color, "number",
+            "the UI state remains available while notifications are dispatched");
+        }
+        serviceTimes.push(performance.now() - startedAt);
+      }
+      const after = ext._peripheral.portValues.A.sensorTelemetry.measurements;
+      assert.equal(after.color.samplesReceived - beforeColorSamples, sampleRate);
+      if (modeKind === "combined") {
+        assert.equal(after.reflection.samplesReceived - beforeReflectionSamples, sampleRate);
+      }
+      assert.equal(device.writes.filter(message =>
+        message[2] === 0x21 && message[4] === 0
+      ).length, readsBefore,
+      `${modeKind} notification handling issues no periodic Port Value reads`);
+      const sorted = [...serviceTimes].sort((a, b) => a - b);
+      const cpu = process.cpuUsage(cpuBefore);
+      summaries.push({
+        mode: modeKind,
+        sampleRate,
+        acceptedColorSamples: after.color.samplesReceived - beforeColorSamples,
+        acceptedReflectionSamples: modeKind === "combined"
+          ? after.reflection.samplesReceived - beforeReflectionSamples
+          : null,
+        averageServiceMs: serviceTimes.reduce((sum, value) => sum + value, 0) / serviceTimes.length,
+        medianServiceMs: sorted[Math.floor(sorted.length / 2)],
+        p95ServiceMs: sorted[Math.ceil(sorted.length * 0.95) - 1],
+        maxServiceMs: sorted.at(-1),
+        processCpuMs: (cpu.user + cpu.system) / 1000,
+        heapDeltaBytes: process.memoryUsage().heapUsed - memoryBefore,
+        periodicSensorReadRequests: 0,
+      });
+    }
+  }
+  console.log("SPIKE_ESSENTIAL_SYNTHETIC_LOAD " + JSON.stringify({
+    source: "FakeHub LWP3 notifications; modeled software handling only",
+    scenarios: summaries,
+  }));
+});
+
 test("Essential color Combined Mode follows the advertised mask and preserves delta values", async () => {
   const state = setup({hubKind: "essential"});
   await connectEssential(state);
@@ -7215,7 +7490,7 @@ test("Essential Combined Mode streams color, reflection, and exact RGB I data to
     message[2] === 0x42 && message[3] === portId && message[4] === 0x01
   ).at(-1);
   assert.deepEqual(combinedSetup.slice(5), [0, 0x00, 0x10, 0x50, 0x51, 0x52, 0x53]);
-  device.emitLWP3([7, 0, 0x48, portId, 0x00, 0x3f, 0x00]);
+  // The set-combination notification is optional and omitted by this model.
   await waitUntil(() => device.writes.some(message =>
     message[2] === 0x42 && message[3] === portId && message[4] === 0x03
   ), "Combined Mode unlock sent");
@@ -8176,6 +8451,15 @@ test("Prime absolute angle paths stay absolute, encode V2 direction, and omit th
     ))),
     {i: 99, c: "a", g: 0, h: "clockwise"}
   );
+
+  hub._controllerVersion = "brickwright-spike-controller/5";
+  await state.ext.motorRunToPosition({
+    PORT: "C", POSITION: 270, PATH: "counterclockwise", SPEED: 35,
+  });
+  assert.equal(fakeHub.receivedRequests.at(-1).c, "a");
+  assert.equal(fakeHub.receivedRequests.at(-1).g, 270);
+  assert.equal(fakeHub.receivedRequests.at(-1).h, "counterclockwise",
+    "Version 5 accepts the previously rejected absolute angle path");
 
   hub._controllerVersion = "brickwright-spike-controller/1";
   assert.deepEqual(
