@@ -1,6 +1,9 @@
 node_modules/*
-build/*
-dist/*
+build/**
+dist/**
+# The desktop app stages generated editor bundles here; lint their source before staging.
+desktop/build/**
+desktop/dist/**
 test/*
 src/examples/*
 
@@ -9,3 +12,6 @@ src/addons/addons
 src/addons/libraries
 src/addons/api-libraries
 src/addons/generated
+# Standalone Scratch extension keeps the upstream browser-script style; its
+# syntax and LWP3 behavior are checked by the SPIKE transport test suite.
+static/extensions/CrispStrobe/legospike_turbowarp_transpile.js
